@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+
+[[mods]]
+modId="testbridge"
+version="${file.jarVersion}"
+displayName="Claude Test Bridge"
+authors="Travelboy22"
+description='''Dev-only client mod: a localhost HTTP API (token protected) that lets a test tool look at and drive the client.'''
+
+[[dependencies.testbridge]]
+    modId="neoforge"
+    type="required"
+    versionRange="[21.1.0,)"
+    ordering="NONE"
+    side="CLIENT"
+[[dependencies.testbridge]]
+    modId="minecraft"
+    type="required"
+    versionRange="[1.21.1]"
+    ordering="NONE"
+    side="CLIENT"
+
+[[mixins]]
+config="testbridge.mixins.json"

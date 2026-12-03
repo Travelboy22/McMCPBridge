@@ -1,0 +1,47 @@
+# Claude Test Bridge
+
+A dev-only client mod plus an MCP server that lets Claude (or any MCP client) look at and drive a Minecraft dev client to test mods: launch it, read screens and slots, click, type, press keys, run commands, take screenshots and read blocks.
+
+The mod serves a small HTTP API on `127.0.0.1`, protected by a random token. It writes the address and token to a state file. The MCP server reads that file and turns the API into `mc_*` tools.
+
+**Never ship it in a modpack.** It is for development clients only.
+
+## Layout
+
+| Folder | What |
+|---|---|
+| `neoforge-1.21.1/` | Bridge mod for NeoForge 1.21.1 |
+| `forge-1.20.1/` | Bridge mod for Forge 1.20.1 |
+| `mcp/minecraft_mcp.py` | MCP server (stdio, Python 3, no third-party packages) |
+| `dist/` | Built bridge jars that `mc_launch` copies into a project's `run/mods` |
+
+Both loaders share the MCP server, so they live side by side on one branch, unlike the mod repos, which keep one branch per version.
+
+## Building
+
+```
+cd neoforge-1.21.1
+gradlew build
+```
+
+Copy `build/libs/testbridge-*.jar` into `dist/` as `testbridge-neoforge-1.21.1.jar` (or `testbridge-forge-1.20.1.jar` for Forge). Gradle downloads a matching JDK (21 for NeoForge, 17 for Forge) if none is installed.
+
+## MCP server
+
+The server expects this repo at `<modding root>/tools/testbridge`, with mod projects such as `<modding root>/beegenerator/1.21.1`. Set `MODDING_ROOT` to point it somewhere else.
+
+```json
+{ "mcpServers": { "minecraft": { "command": "python", "args": ["<modding root>/tools/testbridge/mcp/minecraft_mcp.py"] } } }
+```
+
+Each MCP server process keeps its own state file (`~/.mc-testbridge/mcp-<pid>.json`) and only controls the client it launched. That way two sessions never take over each other's game. `mc_attach` joins a client that is already running, and `TESTBRIDGE_STATE_FILE` overrides the state file path.
+
+**Tools:**
+- **Client:** `mc_launch`, `mc_stop`, `mc_attach`, `mc_state`, `mc_wait`
+- **Screens:** `mc_screenshot`, `mc_screen`, `mc_click`, `mc_key`, `mc_type`, `mc_slot`, `mc_close_screen`
+- **Worlds:** `mc_worlds`, `mc_create_world`, `mc_open_world`, `mc_leave_world`
+- **In game:** `mc_command`, `mc_chat`, `mc_use_block`, `mc_look`, `mc_hold`, `mc_use_item`, `mc_block`
+
+## License
+
+MIT © 2026 Travelboy22

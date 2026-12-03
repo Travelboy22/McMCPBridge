@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.claude.testbridge.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["MouseHandlerMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
