@@ -274,9 +274,11 @@ TOOLS = [
      S({"slot": INT, "button": INT, "type": STR}, ["slot"]), lambda a: call("/slot", a)),
     ("mc_close_screen", "Close the open screen/container.", S(), lambda a: call("/close", {})),
     ("mc_worlds", "List singleplayer worlds.", S(), lambda a: call("/worlds")),
-    ("mc_create_world", "Create and join a new singleplayer world (default: flat, creative, cheats on, peaceful). Waits until the player is in the world.",
-     S({"name": STR, "flat": BOOL, "gameMode": STR, "seed": INT}),
-     lambda a: world_wait(call("/world/create", a))),
+    ("mc_create_world", "Create and join a new singleplayer world (default: flat, creative, cheats on, peaceful). Waits until the player is in the world. "
+     "preset picks the world type by id (e.g. 'tfc:overworld', 'minecraft:large_biomes'); preset='default' or flat=false uses whatever the "
+     "Create World screen would pick, so modpack defaults such as TFC's apply.",
+     S({"name": STR, "flat": BOOL, "preset": STR, "gameMode": STR, "seed": INT}),
+     lambda a: world_wait(call("/world/create", a, timeout=180))),
     ("mc_open_world", "Join an existing singleplayer world by folder id (from mc_worlds). Waits until in the world.",
      S({"id": STR}, ["id"]), lambda a: world_wait(call("/world/open", a))),
     ("mc_leave_world", "Save and quit to the title screen.", S(), lambda a: {"leave": call("/world/leave", {}), "wait": wait_for({"inWorld": False, "timeout": 60})}),

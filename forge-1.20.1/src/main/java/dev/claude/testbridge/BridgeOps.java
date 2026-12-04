@@ -36,7 +36,11 @@ import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.WorldOptions;
+import net.minecraft.world.level.levelgen.presets.WorldPreset;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
+import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.storage.LevelSummary;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -396,6 +400,23 @@ public final class BridgeOps {
 		boolean flat = !b.has("flat") || b.get("flat").getAsBoolean();
 		GameType mode = GameType.byName(b.has("gameMode") ? b.get("gameMode").getAsString() : "creative", GameType.CREATIVE);
 		long seed = b.has("seed") ? b.get("seed").getAsLong() : WorldOptions.randomSeed();
+		// World type: an explicit "preset" (e.g. "tfc:overworld"), else flat, else whatever the Create World screen
+		// would pick. Mods such as TFC only set their default preset inside that screen, so ask the screen.
+		String presetArg = b.has("preset") ? b.get("preset").getAsString() : "";
+		ResourceKey<WorldPreset> presetKey;
+		String presetSource;
+		if (!presetArg.isEmpty() && !presetArg.equals("default")) {
+			presetKey = ResourceKey.create(Registries.WORLD_PRESET, new ResourceLocation(presetArg));
+			presetSource = "argument";
+		} else if (flat && presetArg.isEmpty()) {
+			presetKey = WorldPresets.FLAT;
+			presetSource = "flat";
+		} else {
+			ResourceKey<WorldPreset> fromScreen = defaultPresetFromCreateWorldScreen();
+			presetKey = fromScreen != null ? fromScreen : WorldPresets.NORMAL;
+			presetSource = fromScreen != null ? "create-world screen default" : "vanilla default (screen gave none)";
+		}
+		final ResourceKey<WorldPreset> preset = presetKey;
 		return onRender(() -> {
 			Minecraft mc = mc();
 			if (mc.level != null)
@@ -409,9 +430,53 @@ public final class BridgeOps {
 			LevelSettings settings = new LevelSettings(name, mode, false, Difficulty.PEACEFUL, true, new GameRules(), WorldDataConfiguration.DEFAULT);
 			WorldOptions options = new WorldOptions(seed, false, false);
 			mc.execute(() -> mc.createWorldOpenFlows().createFreshLevel(folder, settings, options,
-					ra -> ra.registryOrThrow(Registries.WORLD_PRESET).getHolderOrThrow(flat ? WorldPresets.FLAT : WorldPresets.NORMAL).value().createWorldDimensions()));
-			return ok("folder", folder, "note", "World is loading; poll state until inWorld is true.");
+					ra -> ra.registryOrThrow(Registries.WORLD_PRESET).getHolderOrThrow(preset).value().createWorldDimensions()));
+			return ok("folder", folder, "preset", preset.location().toString(), "presetSource", presetSource,
+					"note", "World is loading; poll state until inWorld is true.");
 		});
+	}
+
+	/** Opens the vanilla Create World screen (where mods apply their default world type), reads its preset, closes it. */
+	private static ResourceKey<WorldPreset> defaultPresetFromCreateWorldScreen() throws Exception {
+		onRender(() -> {
+			Minecraft mc = mc();
+			if (mc.level != null)
+				throw new IllegalStateException("already in a world; leave it first");
+			CreateWorldScreen.openFresh(mc, new TitleScreen());
+			return null;
+		});
+		long deadline = System.currentTimeMillis() + 60_000;
+		ResourceKey<WorldPreset> found = null;
+		boolean opened = false;
+		while (System.currentTimeMillis() < deadline) {
+			Thread.sleep(250);
+			Object[] r = onRender(() -> {
+				if (mc().screen instanceof CreateWorldScreen cws) {
+					var type = cws.getUiState().getWorldType();
+					var holder = type == null ? null : type.preset();
+					return new Object[] { Boolean.TRUE, holder == null ? null : holder.unwrapKey().orElse(null) };
+				}
+				return new Object[] { Boolean.FALSE, null };
+			});
+			if ((Boolean) r[0]) {
+				opened = true;
+				@SuppressWarnings("unchecked")
+				ResourceKey<WorldPreset> k = (ResourceKey<WorldPreset>) r[1];
+				found = k;
+				break;
+			}
+		}
+		if (opened) {
+			onRender(() -> {
+				if (mc().screen instanceof CreateWorldScreen cws)
+					cws.onClose(); // also releases the screen's temporary data pack folder
+				if (!(mc().screen instanceof TitleScreen))
+					mc().setScreen(new TitleScreen());
+				return null;
+			});
+			Thread.sleep(500);
+		}
+		return found;
 	}
 
 	public Object openWorld(JsonObject b) throws Exception {
