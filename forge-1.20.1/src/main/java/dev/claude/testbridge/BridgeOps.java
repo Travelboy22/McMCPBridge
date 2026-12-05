@@ -331,6 +331,10 @@ public final class BridgeOps {
 				s.keyReleased(code, 0, mods);
 				return ok("key", code, "target", "screen", "handled", handled);
 			}
+			if (code == InputConstants.KEY_F1) { // F1 is handled by the keyboard handler, not a key mapping
+				mc.options.hideGui = !mc.options.hideGui;
+				return ok("key", code, "target", "hideGui", "hideGui", mc.options.hideGui);
+			}
 			if (code == InputConstants.KEY_ESCAPE && mc.level != null) {
 				mc.pauseGame(false);
 				return ok("key", code, "target", "pause");

@@ -24,7 +24,7 @@ cd neoforge-1.21.1
 gradlew build
 ```
 
-Copy `build/libs/testbridge-*.jar` into `dist/` as `testbridge-neoforge-1.21.1.jar` (or `testbridge-forge-1.20.1.jar` for Forge). Gradle downloads a matching JDK (21 for NeoForge, 17 for Forge) if none is installed.
+Copy `build/libs/testbridge-*.jar` into `dist/` as `testbridge-neoforge-1.21.1.jar`. For Forge, copy `build/libs/testbridge-*.jar` to `testbridge-forge-1.20.1.jar` and `build/devlibs/testbridge-*.jar` to `testbridge-forge-1.20.1-dev.jar` (the dev jar is the one `mc_launch` installs in dev clients). Gradle downloads a matching JDK (21 for NeoForge, 17 for Forge) if none is installed.
 
 ## MCP server
 
