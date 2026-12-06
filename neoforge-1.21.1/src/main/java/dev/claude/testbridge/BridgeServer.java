@@ -68,7 +68,10 @@ public final class BridgeServer {
 		}));
 		route("/state", (b, q) -> ops.state());
 		route("/screen", (b, q) -> ops.screen());
-		route("/click", (b, q) -> ops.click(b));
+		route("/click", (b, q) -> ops.clickAny(b));
+		route("/drag", (b, q) -> ops.drag(b));
+		route("/scroll", (b, q) -> ops.scroll(b));
+		route("/window", (b, q) -> ops.window(b));
 		route("/key", (b, q) -> ops.key(b));
 		route("/type", (b, q) -> ops.type(b));
 		route("/slot", (b, q) -> ops.slot(b));
@@ -115,7 +118,8 @@ public final class BridgeServer {
 				return;
 			Map<String, String> q = query(ex);
 			int maxWidth = Integer.parseInt(q.getOrDefault("maxWidth", "960"));
-			byte[] png = ops.screenshotPng(maxWidth);
+			int width = Integer.parseInt(q.getOrDefault("width", "0"));
+			byte[] png = ops.screenshotPng(maxWidth, width);
 			ex.getResponseHeaders().add("Content-Type", "image/png");
 			ex.sendResponseHeaders(200, png.length);
 			try (OutputStream os = ex.getResponseBody()) {

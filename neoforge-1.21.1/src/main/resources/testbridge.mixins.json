@@ -3,6 +3,6 @@
   "minVersion": "0.8",
   "package": "dev.claude.testbridge.mixin",
   "compatibilityLevel": "JAVA_21",
-  "client": ["MouseHandlerMixin"],
+  "client": ["MouseHandlerMixin", "MouseHandlerAccessor", "MinecraftAccessor", "InputConstantsMixin", "ChatComponentMixin", "GuiMixin"],
   "injectors": { "defaultRequire": 1 }
 }

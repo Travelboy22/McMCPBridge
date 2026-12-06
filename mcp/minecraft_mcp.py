@@ -62,6 +62,9 @@ def call(path, body=None, query=None, raw=False, timeout=40):
             payload = r.read()
     except urllib.error.HTTPError as e:
         payload = e.read()
+        if e.code == 404:
+            raise RuntimeError("The running client's bridge jar has no %s endpoint (it is older than this MCP server). "
+                               "Restart the client with mc_launch, which installs the current jar from %s." % (path, BRIDGE_DIST))
         try:
             raise RuntimeError(json.loads(payload).get("error", payload.decode(errors="replace")))
         except ValueError:
@@ -227,20 +230,59 @@ def world_wait(started):
     return out
 
 
+def hold_timeout(args):
+    return 40 + max(0, int(args.get("holdTicks", 0) or 0)) * 0.2
+
+
+def chat_seq():
+    try:
+        return call("/chat", query={"since": 1 << 62}, timeout=5).get("lastSeq")
+    except Exception:
+        return None
+
+
+def with_chat(fn, wait_ms=250):
+    """Wraps an action so its result also carries the chat lines and action-bar text that appeared meanwhile."""
+    def run(args):
+        seq = chat_seq()
+        res = fn(args)
+        if seq is not None and isinstance(res, dict):
+            time.sleep(max(0, float(args.get("chatWaitMs", wait_ms))) / 1000.0)
+            try:
+                msgs = call("/chat", query={"since": seq}, timeout=5).get("messages", [])
+                res["chat"] = [m.get("text") for m in msgs if not m.get("overlay")]
+                res["actionBar"] = [m.get("text") for m in msgs if m.get("overlay")]
+            except Exception as e:
+                res["chatError"] = str(e)
+        return res
+    return run
+
+
 def tool_use_block(args):
     if args.get("teleport", True):
         x, y, z = args["x"], args["y"], args["z"]
         call("/command", {"command": "tp @s %s %s %s" % (x + 0.5, y + 1, z + 2.5), "waitMs": 300})
         time.sleep(0.3)
-    res = call("/use", {k: args[k] for k in ("x", "y", "z", "face", "hand") if k in args})
+    res = call("/use", {k: args[k] for k in ("x", "y", "z", "face", "hand", "holdTicks") if k in args}, timeout=hold_timeout(args))
     time.sleep(float(args.get("settleSeconds", 0.6)))
     res["screenAfter"] = call("/state").get("screen")
     return res
 
 
 def screenshot_content(args):
-    png = call("/screenshot", query={"maxWidth": int(args.get("maxWidth", 960))}, raw=True)
-    return [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"}]
+    query = {"maxWidth": int(args.get("maxWidth", 960))}
+    if args.get("width"):
+        query["width"] = int(args["width"])
+    png = call("/screenshot", query=query, raw=True)
+    content = [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"}]
+    if args.get("path"):
+        out = Path(os.path.expandvars(os.path.expanduser(str(args["path"]))))
+        if not out.suffix:
+            out = out.with_suffix(".png")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(png)
+        content.append({"type": "text", "text": json.dumps({"saved": str(out.resolve()), "bytes": len(png)})})
+    return content
 
 
 # ------------------------------------------------------------------ tool table
@@ -260,18 +302,40 @@ TOOLS = [
     ("mc_stop", "Stop the Minecraft client this session launched (never another session's).", S(), tool_stop),
     ("mc_attach", "Join a bridge client that is already running (started by another tool or session): lists them, or attaches by pid or project. Use only when asked; the client belongs to whoever started it.",
      S({"pid": INT, "project": STR}), tool_attach),
-    ("mc_state", "Current client state: open screen, in-world flag, player position/rotation/dimension/game mode, held item, block under crosshair.",
+    ("mc_state", "Current client state: open screen, in-world flag, player position/rotation/dimension/game mode, held item, block under crosshair, "
+     "fps, frameTimeMs (average over the last 60 frames), lastFrameTimeMs, and window (width/height, framebuffer size, GUI scale and size, fullscreen, minimized, maximized).",
      S(), lambda a: call("/state")),
-    ("mc_screenshot", "Screenshot of the game window as a PNG image.", S({"maxWidth": INT}), None),
+    ("mc_screenshot", "Screenshot of the game window as a PNG image. maxWidth (default 960) only shrinks; width scales to exactly that width (up or down). "
+     "path also saves the PNG to that file (folders are created, .png added if there is no extension); the image is still returned.",
+     S({"maxWidth": INT, "width": INT, "path": STR}), None),
+    ("mc_window", "Resize the game window (width, height in window pixels) and/or switch fullscreen on or off (like F11; options.txt is not changed). "
+     "A minimized window is restored first (restore=false to skip). Returns the window info before and after.",
+     S({"width": INT, "height": INT, "fullscreen": BOOL, "restore": BOOL}), lambda a: call("/window", a)),
     ("mc_screen", "Describe the open screen: widgets (index, text, position, active) and, for container screens, every slot with its item and screen position.",
      S(), lambda a: call("/screen")),
-    ("mc_click", "Click a widget on the open screen by visible text (exact, then substring match), by widget index from mc_screen, or at GUI coordinates x,y.",
-     S({"text": STR, "index": INT, "x": NUM, "y": NUM, "button": INT}), lambda a: call("/click", a)),
-    ("mc_key", "Press a key: names like escape, enter, tab, e, f3, 1-9, or a GLFW key code. Goes to the open screen, or to key bindings when in-game.",
-     S({"key": STR, "modifiers": INT}, ["key"]), lambda a: call("/key", a)),
+    ("mc_click", "Click on the open screen: a widget by visible text (exact, then substring match) or by widget index from mc_screen, or at GUI coordinates x,y. "
+     "Clicks at x,y are real mouse events: the cursor moves there, frames render (so hover states update), then the press and release go through the game's own "
+     "mouse callback (mouseClicked + mouseReleased, mod screen events, carried item kept), as a human click does. This works on custom screens such as FTB Quests "
+     "and modded grids. Text/index clicks call the widget directly as before; real=true makes them real too, real=false makes x,y clicks direct. "
+     "button: 0 left, 1 right, 2 middle; modifiers: GLFW bits (1 shift, 2 ctrl, 4 alt), held as keys during a real click (so modifiers=1 is a real shift-click). Returns screen and carried item before/after, plus chat and actionBar lines that appeared.",
+     S({"text": STR, "index": INT, "x": NUM, "y": NUM, "button": INT, "modifiers": INT, "real": BOOL, "chatWaitMs": INT}), with_chat(lambda a: call("/click", a))),
+    ("mc_drag", "Drag with a mouse button held on the open screen, with real mouse events: press at x1,y1, move in 'steps' steps (default 8, one frame each), release at x2,y2. "
+     "Or give points=[[x,y],...] for a path. GUI coordinates, like mc_click.",
+     S({"x1": NUM, "y1": NUM, "x2": NUM, "y2": NUM, "steps": INT, "points": {"type": "array", "items": {"type": "array", "items": NUM}},
+        "button": INT, "modifiers": INT}), with_chat(lambda a: call("/drag", a))),
+    ("mc_scroll", "Turn the mouse wheel at GUI point x,y through the game's own scroll callback (the screen's mouseScrolled), e.g. to zoom the FTB quest book or scroll a list. "
+     "amount: wheel clicks, positive = up/away (default 1); amountX for horizontal. Without x,y it scrolls where the cursor is; with no screen open it changes the hotbar slot. "
+     "modifiers (1 shift, 2 ctrl, 4 alt) are held during the scroll, e.g. ctrl+wheel.",
+     S({"x": NUM, "y": NUM, "amount": NUM, "amountX": NUM, "modifiers": INT}), lambda a: call("/scroll", a)),
+    ("mc_key", "Press a key: names like escape, enter, tab, e, f3, 1-9, shift, ctrl, alt, or a GLFW key code. Goes to the open screen, or to key bindings when in-game. "
+     "raw=true sends it through the game's real GLFW key callback (KeyboardHandler.keyPress, press then release) and makes the key read as held for code that polls "
+     "the raw key state, so F3, F2 (screenshot), F3 combos written 'f3+b' / 'f3+g', and mod keys such as GenViewer's J work. In raw mode 'a+b+c' presses in order and "
+     "releases in reverse; holdTicks keeps them down that many client ticks. Raw keys don't type characters into text fields (use mc_type). "
+     "Returns chat and actionBar lines that appeared.",
+     S({"key": STR, "modifiers": INT, "raw": BOOL, "holdTicks": INT, "chatWaitMs": INT}, ["key"]), with_chat(lambda a: call("/key", a, timeout=hold_timeout(a)))),
     ("mc_type", "Type text into the focused text field of the open screen.", S({"text": STR}, ["text"]), lambda a: call("/type", a)),
     ("mc_slot", "Click a slot of the open container screen by slot index (from mc_screen). type: PICKUP (default), QUICK_MOVE (shift-click), THROW, SWAP, CLONE.",
-     S({"slot": INT, "button": INT, "type": STR}, ["slot"]), lambda a: call("/slot", a)),
+     S({"slot": INT, "button": INT, "type": STR}, ["slot"]), with_chat(lambda a: call("/slot", a), 150)),
     ("mc_close_screen", "Close the open screen/container.", S(), lambda a: call("/close", {})),
     ("mc_worlds", "List singleplayer worlds.", S(), lambda a: call("/worlds")),
     ("mc_create_world", "Create and join a new singleplayer world (default: flat, creative, cheats on, peaceful). Waits until the player is in the world. "
@@ -285,12 +349,20 @@ TOOLS = [
     ("mc_command", "Run a chat command as the player (leading slash optional), e.g. 'tp @s 0 -60 0' or 'setblock 0 -60 3 beegenerator:beepower'. Returns chat output that followed.",
      S({"command": STR, "waitMs": INT}, ["command"]), lambda a: call("/command", a)),
     ("mc_chat", "Recent chat/system messages after sequence number 'since'.", S({"since": INT}), lambda a: call("/chat", query={"since": a.get("since", 0)})),
-    ("mc_use_block", "Right-click a block at x,y,z (like using it to open its GUI). By default teleports the player next to it first. Returns the screen that opened.",
-     S({"x": INT, "y": INT, "z": INT, "face": STR, "hand": STR, "teleport": BOOL, "settleSeconds": NUM}, ["x", "y", "z"]), tool_use_block),
+    ("mc_use_block", "Right-click a block at x,y,z (like using it to open its GUI). By default teleports the player next to it first (to x+0.5, y+1, z+2.5). "
+     "With teleport=false the player stays put; note that a player held sneaking (mc_hold sneak) falls unless standing on a block. "
+     "holdTicks keeps the use key held that many client ticks with the normal use-item logic running, then releases it, as a player holding right-click does "
+     "(TFC firestarter ~75: it lights at 72, eating 32+, drawing a bow 20, charging items); while holding, a block that doesn't take the click passes it to the held item. "
+     "Returns the screen that opened, the hold outcome, and chat and actionBar lines that appeared (e.g. TFC 'Found traces of...').",
+     S({"x": INT, "y": INT, "z": INT, "face": STR, "hand": STR, "teleport": BOOL, "settleSeconds": NUM, "holdTicks": INT, "chatWaitMs": INT}, ["x", "y", "z"]),
+     with_chat(tool_use_block, 0)),
     ("mc_look", "Turn the player: either yaw+pitch, or look at a point x,y,z.", S({"yaw": NUM, "pitch": NUM, "x": NUM, "y": NUM, "z": NUM}), lambda a: call("/look", a)),
     ("mc_hold", "Hold (down=true, default) or release (down=false) a player key: sneak, sprint, jump, forward, back, left, right, use, attack. Held keys act like a real player holding them (e.g. sneak + mc_use_block = sneak-right-click).",
-     S({"key": STR, "down": BOOL}, ["key"]), lambda a: call("/hold", a)),
-    ("mc_use_item", "Use the held item in the air (right-click without a target block). hand: main (default) or off.", S({"hand": STR}), lambda a: call("/useitem", a)),
+     S({"key": STR, "down": BOOL}, ["key"]), with_chat(lambda a: call("/hold", a), 100)),
+    ("mc_use_item", "Use the held item in the air (right-click without a target block). hand: main (default) or off. "
+     "holdTicks keeps the use key held that many client ticks, then releases (eat: 32+, bow: 20 for full draw, TFC firestarter: ~75 while looking at the block). "
+     "Returns the hold outcome and chat and actionBar lines that appeared.",
+     S({"hand": STR, "holdTicks": INT, "chatWaitMs": INT}), with_chat(lambda a: call("/useitem", a, timeout=hold_timeout(a)), 300)),
     ("mc_block", "Read the block state and block entity data at x,y,z (client-side view).", S({"x": INT, "y": INT, "z": INT}, ["x", "y", "z"]), lambda a: call("/block", a)),
     ("mc_wait", "Wait until a condition holds: inWorld true/false and/or the open screen's class or title contains screenContains ('' = no screen).",
      S({"inWorld": BOOL, "screenContains": STR, "timeout": NUM}), wait_for),
@@ -304,7 +376,7 @@ def handle(msg):
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "minecraft-testbridge", "version": "0.1.0"}}
+                "serverInfo": {"name": "minecraft-testbridge", "version": "0.2.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":

@@ -1,7 +1,6 @@
 package dev.claude.testbridge;
 
 import net.minecraft.client.Minecraft;
-import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
@@ -13,11 +12,17 @@ final class ClientBridge {
 
 	ClientBridge() {
 		FMLJavaModLoadingContext.get().getModEventBus().addListener((FMLClientSetupEvent e) -> e.enqueueWork(this::start));
-		MinecraftForge.EVENT_BUS.addListener((ClientChatReceivedEvent e) -> ops.recordChat(e.getMessage(), e.isSystem()));
+		BridgeHooks.ops = ops; // chat lines and action-bar text are recorded by ChatComponentMixin and GuiMixin
 		// Never hold the user's mouse cursor: the tool turns the player with mc_look instead.
 		MinecraftForge.EVENT_BUS.addListener((TickEvent.ClientTickEvent e) -> {
-			if (e.phase == TickEvent.Phase.END)
+			if (e.phase == TickEvent.Phase.START)
+				ops.onClientTickStart();
+			else
 				releaseMouse();
+		});
+		MinecraftForge.EVENT_BUS.addListener((TickEvent.RenderTickEvent e) -> {
+			if (e.phase == TickEvent.Phase.END)
+				ops.onRenderFrame();
 		});
 	}
 

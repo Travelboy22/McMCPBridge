@@ -16,6 +16,10 @@ import net.minecraft.client.gui.screens.GenericMessageScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import com.mojang.blaze3d.platform.Window;
+import dev.claude.testbridge.mixin.MinecraftAccessor;
+import dev.claude.testbridge.mixin.MouseHandlerAccessor;
+import org.lwjgl.glfw.GLFW;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -94,11 +98,29 @@ public final class BridgeOps {
 
 	// ---------------------------------------------------------------- chat log
 
-	public synchronized void recordChat(Component message, boolean system) {
+	private String lastOverlay;
+	private long lastOverlayAt;
+
+	/** Records a chat line, or (overlay=true) action-bar text. Repeats of the same action-bar text within 1 s are merged. */
+	public synchronized void recordChat(Component message, boolean system, boolean overlay) {
+		String text = message.getString();
+		if (overlay) {
+			long now = System.currentTimeMillis();
+			if (text.equals(lastOverlay) && now - lastOverlayAt < 1000) {
+				lastOverlayAt = now;
+				return;
+			}
+			lastOverlay = text;
+			lastOverlayAt = now;
+			if (text.isEmpty())
+				return;
+		}
 		Map<String, Object> m = new LinkedHashMap<>();
 		m.put("seq", ++chatSeq);
 		m.put("system", system);
-		m.put("text", message.getString());
+		m.put("text", text);
+		if (overlay)
+			m.put("overlay", true);
 		chat.addLast(m);
 		while (chat.size() > 200)
 			chat.removeFirst();
@@ -111,6 +133,117 @@ public final class BridgeOps {
 			if ((long) m.get("seq") > since)
 				out.add(m);
 		return ok("lastSeq", chatSeq, "messages", out);
+	}
+
+	// ---------------------------------------------------------------- tick and frame clock
+
+	private volatile long clientTicks;
+	private volatile long frames;
+	private long lastFrameNanos;
+	private final long[] frameTimes = new long[60];
+	private int frameTimeCount, frameTimePos;
+	/** While > 0: keep the use key down until this client tick, then release it. */
+	private volatile long useHoldUntil;
+	private volatile boolean useHoldDone = true;
+	private volatile boolean useHoldWasUsing;
+	private volatile int useHoldTicksUsing;
+
+	/** Called at the start of every client tick (before key bindings are handled). */
+	public void onClientTickStart() {
+		clientTicks++;
+		if (!useHoldDone) {
+			Minecraft mc = mc();
+			if (clientTicks < useHoldUntil && mc.player != null) {
+				mc.options.keyUse.setDown(true);
+			} else {
+				if (mc.player != null) {
+					useHoldWasUsing = mc.player.isUsingItem();
+					useHoldTicksUsing = mc.player.getTicksUsingItem();
+				}
+				mc.options.keyUse.setDown(false); // the vanilla key handler releases the item this same tick
+				useHoldDone = true;
+			}
+		}
+	}
+
+	/** Called after every rendered frame. */
+	public void onRenderFrame() {
+		long now = System.nanoTime();
+		if (lastFrameNanos != 0) {
+			synchronized (frameTimes) {
+				frameTimes[frameTimePos] = now - lastFrameNanos;
+				frameTimePos = (frameTimePos + 1) % frameTimes.length;
+				frameTimeCount = Math.min(frameTimeCount + 1, frameTimes.length);
+			}
+		}
+		lastFrameNanos = now;
+		frames++;
+	}
+
+	private double averageFrameMs() {
+		synchronized (frameTimes) {
+			if (frameTimeCount == 0)
+				return 0;
+			long sum = 0;
+			for (int i = 0; i < frameTimeCount; i++)
+				sum += frameTimes[i];
+			return round(sum / (double) frameTimeCount / 1_000_000.0);
+		}
+	}
+
+	/** Waits for n more client ticks (gives up after a generous timeout). */
+	private void awaitTicks(long n) throws InterruptedException {
+		long target = clientTicks + n;
+		long deadline = System.currentTimeMillis() + n * 200 + 10_000;
+		while (clientTicks < target && System.currentTimeMillis() < deadline)
+			Thread.sleep(5);
+	}
+
+	/** Waits for n more rendered frames; carries on after 1.5 s if the window isn't rendering (minimized). */
+	private void awaitFrames(long n) throws InterruptedException {
+		long target = frames + n;
+		long deadline = System.currentTimeMillis() + 1500;
+		while (frames < target && System.currentTimeMillis() < deadline)
+			Thread.sleep(2);
+	}
+
+	/** Holds the use key for holdTicks client ticks, with the vanilla use-item logic running, then releases it. */
+	private Map<String, Object> holdUse(int holdTicks) throws Exception {
+		if (holdTicks <= 0)
+			return null;
+		onRender(() -> {
+			Minecraft mc = mc();
+			((MinecraftAccessor) mc).testbridge$setRightClickDelay(4); // as after a real right-click
+			mc.options.keyUse.setDown(true);
+			useHoldWasUsing = false;
+			useHoldTicksUsing = 0;
+			useHoldUntil = clientTicks + holdTicks;
+			useHoldDone = false;
+			return null;
+		});
+		long deadline = System.currentTimeMillis() + holdTicks * 200L + 15_000;
+		while (!useHoldDone && System.currentTimeMillis() < deadline)
+			Thread.sleep(5);
+		if (!useHoldDone) {
+			onRender(() -> {
+				mc().options.keyUse.setDown(false);
+				useHoldDone = true;
+				return null;
+			});
+		}
+		awaitTicks(2); // let the release reach the server
+		return onRender(() -> {
+			Minecraft mc = mc();
+			Map<String, Object> m = new LinkedHashMap<>();
+			m.put("heldTicks", holdTicks);
+			m.put("wasUsingItemAtRelease", useHoldWasUsing);
+			m.put("ticksUsingItemAtRelease", useHoldTicksUsing);
+			if (mc.player != null) {
+				m.put("mainHandAfter", describe(mc.player.getMainHandItem()));
+				m.put("offHandAfter", describe(mc.player.getOffhandItem()));
+			}
+			return m;
+		});
 	}
 
 	// ---------------------------------------------------------------- state / screen
@@ -129,6 +262,10 @@ public final class BridgeOps {
 			m.put("paused", mc.isPaused());
 			m.put("mouseGrabbed", mc.mouseHandler.isMouseGrabbed());
 			m.put("windowFocused", mc.isWindowActive());
+			m.put("fps", mc.getFps());
+			m.put("frameTimeMs", averageFrameMs());
+			m.put("lastFrameTimeMs", round(mc.getFrameTimeNs() / 1_000_000.0));
+			m.put("window", windowInfo());
 			if (mc.getSingleplayerServer() != null)
 				m.put("world", mc.getSingleplayerServer().getWorldData().getLevelName());
 			if (mc.player != null && mc.level != null) {
@@ -288,10 +425,166 @@ public final class BridgeOps {
 				y = w.getY() + w.getHeight() / 2.0;
 				target = w.getMessage().getString();
 			}
+			boolean real = b.has("real") ? b.get("real").getAsBoolean() : target.equals("point");
+			if (real)
+				return new Object[] { target, x, y };
 			boolean handled = s.mouseClicked(x, y, button);
 			s.mouseReleased(x, y, button);
-			return ok("clicked", target, "x", x, "y", y, "handled", handled);
+			return ok("clicked", target, "x", x, "y", y, "handled", handled, "mode", "direct");
 		});
+	}
+
+	/** mc_click entry point: widget/direct clicks as before, real mouse events for points (or real=true). */
+	public Object clickAny(JsonObject b) throws Exception {
+		Object r = click(b);
+		if (!(r instanceof Object[] a))
+			return r;
+		int button = b.has("button") ? b.get("button").getAsInt() : 0;
+		int mods = b.has("modifiers") ? b.get("modifiers").getAsInt() : 0;
+		double x = (Double) a[1], y = (Double) a[2];
+		Map<String, Object> before = onRender(BridgeOps::mouseSnapshot);
+		List<Integer> held = modifierKeys(mods);
+		BridgeHooks.VIRTUAL_KEYS.addAll(held);
+		try {
+			moveMouse(x, y);
+			awaitFrames(2);
+			press(button, mods, true);
+			awaitFrames(1);
+			press(button, mods, false);
+			awaitFrames(2);
+		} finally {
+			BridgeHooks.VIRTUAL_KEYS.removeAll(held);
+		}
+		Map<String, Object> out = ok("clicked", a[0], "x", x, "y", y, "button", button, "mode", "real");
+		out.put("before", before);
+		out.put("after", onRender(BridgeOps::mouseSnapshot));
+		return out;
+	}
+
+	/** Screen and carried item, to show what a click changed. */
+	private static Map<String, Object> mouseSnapshot() {
+		Minecraft mc = mc();
+		Map<String, Object> m = new LinkedHashMap<>();
+		m.put("screen", mc.screen == null ? null : mc.screen.getClass().getName());
+		m.put("title", mc.screen == null ? null : mc.screen.getTitle().getString());
+		if (mc.screen instanceof AbstractContainerScreen<?> acs)
+			m.put("carried", describe(acs.getMenu().getCarried()));
+		return m;
+	}
+
+	/** Moves the game's cursor to GUI point x,y and sends the screen mouseMoved (and mouseDragged while a button is down). */
+	private void moveMouse(double gx, double gy) throws Exception {
+		onRender(() -> {
+			Minecraft mc = mc();
+			Window w = mc.getWindow();
+			double sx = (double) w.getScreenWidth() / w.getGuiScaledWidth();
+			double sy = (double) w.getScreenHeight() / w.getGuiScaledHeight();
+			double oldGx = mc.mouseHandler.xpos() / sx, oldGy = mc.mouseHandler.ypos() / sy;
+			MouseHandlerAccessor acc = (MouseHandlerAccessor) mc.mouseHandler;
+			acc.testbridge$setXpos(gx * sx);
+			acc.testbridge$setYpos(gy * sy);
+			Screen s = mc.screen;
+			if (s != null && mc.getOverlay() == null) {
+				// The game only forwards cursor moves while its window is focused; a driven window usually isn't.
+				s.mouseMoved(gx, gy);
+				int active = acc.testbridge$getActiveButton();
+				if (active != -1)
+					s.mouseDragged(gx, gy, active, gx - oldGx, gy - oldGy);
+			}
+			return null;
+		});
+	}
+
+	/** GLFW modifier bits (1 shift, 2 ctrl, 4 alt) as held keys, so Screen.hasShiftDown() and friends see them. */
+	private static List<Integer> modifierKeys(int mods) {
+		List<Integer> keys = new ArrayList<>();
+		if ((mods & GLFW.GLFW_MOD_SHIFT) != 0)
+			keys.add(GLFW.GLFW_KEY_LEFT_SHIFT);
+		if ((mods & GLFW.GLFW_MOD_CONTROL) != 0)
+			keys.add(GLFW.GLFW_KEY_LEFT_CONTROL);
+		if ((mods & GLFW.GLFW_MOD_ALT) != 0)
+			keys.add(GLFW.GLFW_KEY_LEFT_ALT);
+		return keys;
+	}
+
+	/** A mouse button press or release through the game's own GLFW mouse-button callback. */
+	private void press(int button, int mods, boolean down) throws Exception {
+		onRender(() -> {
+			Minecraft mc = mc();
+			((MouseHandlerAccessor) mc.mouseHandler).testbridge$onPress(mc.getWindow().getWindow(), button, down ? GLFW.GLFW_PRESS : GLFW.GLFW_RELEASE, mods);
+			return null;
+		});
+	}
+
+	/** mc_drag: press at the first point, move through the rest, release at the last. */
+	public Object drag(JsonObject b) throws Exception {
+		List<double[]> pts = new ArrayList<>();
+		if (b.has("points")) {
+			for (var e : b.getAsJsonArray("points")) {
+				var arr = e.getAsJsonArray();
+				pts.add(new double[] { arr.get(0).getAsDouble(), arr.get(1).getAsDouble() });
+			}
+		} else {
+			double x1 = b.get("x1").getAsDouble(), y1 = b.get("y1").getAsDouble();
+			double x2 = b.get("x2").getAsDouble(), y2 = b.get("y2").getAsDouble();
+			int steps = Math.max(1, b.has("steps") ? b.get("steps").getAsInt() : 8);
+			for (int i = 0; i <= steps; i++)
+				pts.add(new double[] { x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps });
+		}
+		if (pts.size() < 2)
+			throw new IllegalArgumentException("give x1,y1,x2,y2 or at least two points");
+		int button = b.has("button") ? b.get("button").getAsInt() : 0;
+		int mods = b.has("modifiers") ? b.get("modifiers").getAsInt() : 0;
+		if (onRender(() -> mc().screen == null))
+			throw new IllegalStateException("no screen open");
+		Map<String, Object> before = onRender(BridgeOps::mouseSnapshot);
+		List<Integer> held = modifierKeys(mods);
+		BridgeHooks.VIRTUAL_KEYS.addAll(held);
+		try {
+			moveMouse(pts.get(0)[0], pts.get(0)[1]);
+			awaitFrames(2);
+			press(button, mods, true);
+			awaitFrames(1);
+			moveMouse(pts.get(0)[0], pts.get(0)[1]); // a drag event over the start point too, as a real hand gives
+			awaitFrames(1);
+			for (int i = 1; i < pts.size(); i++) {
+				moveMouse(pts.get(i)[0], pts.get(i)[1]);
+				awaitFrames(1);
+			}
+			press(button, mods, false);
+			awaitFrames(2);
+		} finally {
+			BridgeHooks.VIRTUAL_KEYS.removeAll(held);
+		}
+		double[] last = pts.get(pts.size() - 1);
+		Map<String, Object> out = ok("from", List.of(pts.get(0)[0], pts.get(0)[1]), "to", List.of(last[0], last[1]), "moves", pts.size() - 1, "button", button);
+		out.put("before", before);
+		out.put("after", onRender(BridgeOps::mouseSnapshot));
+		return out;
+	}
+
+	/** mc_scroll: moves the cursor to x,y and turns the wheel through the game's GLFW scroll callback. */
+	public Object scroll(JsonObject b) throws Exception {
+		double amount = b.has("amount") ? b.get("amount").getAsDouble() : 1;
+		double amountX = b.has("amountX") ? b.get("amountX").getAsDouble() : 0;
+		boolean hasPoint = b.has("x") && b.has("y");
+		List<Integer> held = modifierKeys(b.has("modifiers") ? b.get("modifiers").getAsInt() : 0);
+		BridgeHooks.VIRTUAL_KEYS.addAll(held);
+		String screen;
+		try {
+			if (hasPoint)
+				moveMouse(b.get("x").getAsDouble(), b.get("y").getAsDouble());
+			awaitFrames(hasPoint ? 2 : 0);
+			screen = onRender(() -> {
+				Minecraft mc = mc();
+				((MouseHandlerAccessor) mc.mouseHandler).testbridge$onScroll(mc.getWindow().getWindow(), amountX, amount);
+				return mc.screen == null ? null : mc.screen.getClass().getName();
+			});
+			awaitFrames(2);
+		} finally {
+			BridgeHooks.VIRTUAL_KEYS.removeAll(held);
+		}
+		return ok("amount", amount, "amountX", amountX, "screen", screen, "note", screen == null ? "No screen open: the wheel went to the hotbar." : "");
 	}
 
 	private static int keyCode(String name) {
@@ -307,7 +600,17 @@ public final class BridgeOps {
 			case "down": return InputConstants.KEY_DOWN;
 			case "left": return InputConstants.KEY_LEFT;
 			case "right": return InputConstants.KEY_RIGHT;
-			case "shift": return InputConstants.KEY_LSHIFT;
+			case "shift": case "lshift": return InputConstants.KEY_LSHIFT;
+			case "rshift": return InputConstants.KEY_RSHIFT;
+			case "ctrl": case "control": case "lctrl": return InputConstants.KEY_LCONTROL;
+			case "rctrl": return InputConstants.KEY_RCONTROL;
+			case "alt": case "lalt": return InputConstants.KEY_LALT;
+			case "ralt": return InputConstants.KEY_RALT;
+			case "home": return InputConstants.KEY_HOME;
+			case "end": return InputConstants.KEY_END;
+			case "pageup": return InputConstants.KEY_PAGEUP;
+			case "pagedown": return InputConstants.KEY_PAGEDOWN;
+			case "insert": return InputConstants.KEY_INSERT;
 			default:
 				if (n.matches("f[0-9]{1,2}"))
 					return InputConstants.KEY_F1 + Integer.parseInt(n.substring(1)) - 1;
@@ -320,7 +623,70 @@ public final class BridgeOps {
 		}
 	}
 
+	/** mc_key raw=true: press (in order) and release (in reverse) through the game's GLFW key callback. */
+	public Object keyRaw(JsonObject b) throws Exception {
+		String spec = b.get("key").getAsString().trim();
+		List<Integer> codes = new ArrayList<>();
+		for (String part : spec.length() > 1 ? spec.split("\\+") : new String[] { spec })
+			if (!part.isBlank())
+				codes.add(keyCode(part.trim()));
+		if (codes.isEmpty())
+			throw new IllegalArgumentException("no key given");
+		int extraMods = b.has("modifiers") ? b.get("modifiers").getAsInt() : 0;
+		int holdTicks = b.has("holdTicks") ? b.get("holdTicks").getAsInt() : 0;
+		String screenBefore = onRender(() -> mc().screen == null ? null : mc().screen.getClass().getName());
+		int mods = extraMods;
+		try {
+			for (int code : codes) {
+				int m = mods;
+				onRender(() -> {
+					BridgeHooks.VIRTUAL_KEYS.add(code);
+					sendKey(code, GLFW.GLFW_PRESS, m);
+					return null;
+				});
+				mods |= modBit(code);
+				awaitFrames(1);
+			}
+			if (holdTicks > 0)
+				awaitTicks(holdTicks);
+			else
+				awaitFrames(1);
+		} finally {
+			for (int i = codes.size() - 1; i >= 0; i--) {
+				int code = codes.get(i);
+				mods &= ~modBit(code);
+				int m = mods;
+				onRender(() -> {
+					sendKey(code, GLFW.GLFW_RELEASE, m);
+					BridgeHooks.VIRTUAL_KEYS.remove(code);
+					return null;
+				});
+				awaitFrames(1);
+			}
+		}
+		awaitFrames(1);
+		String screenAfter = onRender(() -> mc().screen == null ? null : mc().screen.getClass().getName());
+		return ok("keys", codes, "mode", "raw", "screenBefore", screenBefore, "screenAfter", screenAfter);
+	}
+
+	private static void sendKey(int code, int action, int mods) {
+		Minecraft mc = mc();
+		int scancode = GLFW.glfwGetKeyScancode(code);
+		mc.keyboardHandler.keyPress(mc.getWindow().getWindow(), code, Math.max(scancode, 0), action, mods);
+	}
+
+	private static int modBit(int code) {
+		return switch (code) {
+			case GLFW.GLFW_KEY_LEFT_SHIFT, GLFW.GLFW_KEY_RIGHT_SHIFT -> GLFW.GLFW_MOD_SHIFT;
+			case GLFW.GLFW_KEY_LEFT_CONTROL, GLFW.GLFW_KEY_RIGHT_CONTROL -> GLFW.GLFW_MOD_CONTROL;
+			case GLFW.GLFW_KEY_LEFT_ALT, GLFW.GLFW_KEY_RIGHT_ALT -> GLFW.GLFW_MOD_ALT;
+			default -> 0;
+		};
+	}
+
 	public Object key(JsonObject b) throws Exception {
+		if (b.has("raw") && b.get("raw").getAsBoolean())
+			return keyRaw(b);
 		int code = keyCode(b.get("key").getAsString());
 		int mods = b.has("modifiers") ? b.get("modifiers").getAsInt() : 0;
 		return onRender(() -> {
@@ -540,7 +906,8 @@ public final class BridgeOps {
 			face = Direction.UP;
 		Direction f = face;
 		InteractionHand hand = b.has("hand") && b.get("hand").getAsString().equalsIgnoreCase("off") ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-		return onRender(() -> {
+		int holdTicks = b.has("holdTicks") ? b.get("holdTicks").getAsInt() : 0;
+		Map<String, Object> res = onRender(() -> {
 			Minecraft mc = mc();
 			if (mc.player == null || mc.gameMode == null)
 				throw new IllegalStateException("not in a world");
@@ -550,9 +917,21 @@ public final class BridgeOps {
 			InteractionResult r = mc.gameMode.useItemOn(mc.player, hand, new BlockHitResult(hitVec, f, pos, false));
 			if (r.shouldSwing())
 				mc.player.swing(hand);
-			return ok("result", r.name(), "distance", round(dist), "block", mc.level.getBlockState(pos).toString(),
+			Map<String, Object> out = ok("result", r.name(), "distance", round(dist), "block", mc.level.getBlockState(pos).toString(),
 					"note", dist > 4.5 ? "Player is far away; the server may reject the interaction. Teleport closer first." : "");
+			// Holding: like a real right-click, a block that doesn't take the click passes it on to the held item.
+			if (holdTicks > 0 && !r.consumesAction() && r != InteractionResult.FAIL && !mc.player.getItemInHand(hand).isEmpty()) {
+				InteractionResult r2 = mc.gameMode.useItem(mc.player, hand);
+				if (r2.shouldSwing())
+					mc.player.swing(hand);
+				out.put("itemResult", r2.name());
+			}
+			return out;
 		});
+		Map<String, Object> hold = holdUse(holdTicks);
+		if (hold != null)
+			res.put("hold", hold);
+		return res;
 	}
 
 	/** Hold or release a movement/action key (sneak, sprint, jump, forward, back, left, right, use, attack). */
@@ -581,15 +960,20 @@ public final class BridgeOps {
 	/** Use the held item without targeting a block (right-click in the air). */
 	public Object useItem(JsonObject b) throws Exception {
 		InteractionHand hand = b.has("hand") && b.get("hand").getAsString().equalsIgnoreCase("off") ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-		return onRender(() -> {
+		int holdTicks = b.has("holdTicks") ? b.get("holdTicks").getAsInt() : 0;
+		Map<String, Object> res = onRender(() -> {
 			Minecraft mc = mc();
 			if (mc.player == null || mc.gameMode == null)
 				throw new IllegalStateException("not in a world");
 			InteractionResult r = mc.gameMode.useItem(mc.player, hand);
 			if (r.shouldSwing())
 				mc.player.swing(hand);
-			return ok("result", r.name(), "sneaking", mc.player.isShiftKeyDown());
+			return ok("result", r.name(), "sneaking", mc.player.isShiftKeyDown(), "usingItem", mc.player.isUsingItem());
 		});
+		Map<String, Object> hold = holdUse(holdTicks);
+		if (hold != null)
+			res.put("hold", hold);
+		return res;
 	}
 
 	public Object look(JsonObject b) throws Exception {
@@ -630,15 +1014,71 @@ public final class BridgeOps {
 		});
 	}
 
+	// ---------------------------------------------------------------- window
+
+	private static Map<String, Object> windowInfo() {
+		Minecraft mc = mc();
+		Window w = mc.getWindow();
+		Map<String, Object> m = new LinkedHashMap<>();
+		m.put("width", w.getScreenWidth());
+		m.put("height", w.getScreenHeight());
+		m.put("framebufferWidth", w.getWidth());
+		m.put("framebufferHeight", w.getHeight());
+		m.put("guiScale", w.getGuiScale());
+		m.put("guiWidth", w.getGuiScaledWidth());
+		m.put("guiHeight", w.getGuiScaledHeight());
+		m.put("fullscreen", w.isFullscreen());
+		m.put("minimized", GLFW.glfwGetWindowAttrib(w.getWindow(), GLFW.GLFW_ICONIFIED) != 0);
+		m.put("maximized", GLFW.glfwGetWindowAttrib(w.getWindow(), GLFW.GLFW_MAXIMIZED) != 0);
+		return m;
+	}
+
+	/** mc_window: resize the game window and/or switch fullscreen; restores a minimized or maximized window first. */
+	public Object window(JsonObject b) throws Exception {
+		Map<String, Object> before = onRender(BridgeOps::windowInfo);
+		onRender(() -> {
+			Window w = mc().getWindow();
+			long h = w.getWindow();
+			boolean restore = !b.has("restore") || b.get("restore").getAsBoolean();
+			if (restore && (GLFW.glfwGetWindowAttrib(h, GLFW.GLFW_ICONIFIED) != 0 || (b.has("width") && GLFW.glfwGetWindowAttrib(h, GLFW.GLFW_MAXIMIZED) != 0)))
+				GLFW.glfwRestoreWindow(h);
+			if (b.has("fullscreen") && b.get("fullscreen").getAsBoolean() != w.isFullscreen())
+				w.toggleFullScreen(); // applied on the next frame, like F11 (options.txt is left alone)
+			return null;
+		});
+		awaitFrames(3);
+		if (b.has("width") || b.has("height")) {
+			onRender(() -> {
+				Window w = mc().getWindow();
+				if (w.isFullscreen() && !(b.has("fullscreen") && !b.get("fullscreen").getAsBoolean()))
+					return null; // a size only applies to windowed mode
+				int nw = b.has("width") ? b.get("width").getAsInt() : w.getScreenWidth();
+				int nh = b.has("height") ? b.get("height").getAsInt() : w.getScreenHeight();
+				w.setWindowed(Math.max(64, nw), Math.max(64, nh));
+				return null;
+			});
+			awaitFrames(3);
+		}
+		Thread.sleep(150);
+		awaitFrames(2);
+		return ok("before", before, "after", onRender(BridgeOps::windowInfo));
+	}
+
 	// ---------------------------------------------------------------- screenshot
 
 	public byte[] screenshotPng(int maxWidth) throws Exception {
+		return screenshotPng(maxWidth, 0);
+	}
+
+	/** width > 0 scales to exactly that width (up or down); otherwise maxWidth only shrinks. */
+	public byte[] screenshotPng(int maxWidth, int width) throws Exception {
 		return onRender(() -> {
 			try (NativeImage img = Screenshot.takeScreenshot(mc().getMainRenderTarget())) {
 				int w = img.getWidth(), h = img.getHeight();
-				if (maxWidth > 0 && w > maxWidth) {
-					int nh = Math.max(1, h * maxWidth / w);
-					try (NativeImage small = new NativeImage(maxWidth, nh, false)) {
+				int target = width > 0 ? width : (maxWidth > 0 && w > maxWidth ? maxWidth : 0);
+				if (target > 0 && target != w) {
+					int nh = Math.max(1, h * target / w);
+					try (NativeImage small = new NativeImage(target, nh, false)) {
 						img.resizeSubRectTo(0, 0, w, h, small);
 						return small.asByteArray();
 					}
