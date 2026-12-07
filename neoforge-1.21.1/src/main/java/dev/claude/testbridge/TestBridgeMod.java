@@ -21,13 +21,13 @@ public class TestBridgeMod {
 		BridgeHooks.ops = ops; // chat lines and action-bar text are recorded by ChatComponentMixin and GuiMixin
 		NeoForge.EVENT_BUS.addListener(ClientTickEvent.Pre.class, e -> ops.onClientTickStart());
 		NeoForge.EVENT_BUS.addListener(RenderFrameEvent.Post.class, e -> ops.onRenderFrame());
-		// Never hold the user's mouse cursor: the tool turns the player with mc_look instead.
+		// Never hold the user's mouse cursor (the tool turns the player with mc_look), unless the user is playing in it.
 		NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, e -> releaseMouse());
 	}
 
 	private static void releaseMouse() {
 		Minecraft mc = Minecraft.getInstance();
-		if (mc.mouseHandler.isMouseGrabbed())
+		if (mc.mouseHandler.isMouseGrabbed() && !BridgeHooks.mayGrabMouse())
 			mc.mouseHandler.releaseMouse();
 	}
 

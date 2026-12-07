@@ -72,6 +72,8 @@ public final class BridgeServer {
 		route("/drag", (b, q) -> ops.drag(b));
 		route("/scroll", (b, q) -> ops.scroll(b));
 		route("/window", (b, q) -> ops.window(b));
+		route("/attack", (b, q) -> ops.attack(b));
+		route("/grab", (b, q) -> ops.grab(b));
 		route("/key", (b, q) -> ops.key(b));
 		route("/type", (b, q) -> ops.type(b));
 		route("/slot", (b, q) -> ops.slot(b));

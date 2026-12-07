@@ -18,6 +18,10 @@ import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import com.mojang.blaze3d.platform.Window;
 import dev.claude.testbridge.mixin.MinecraftAccessor;
+import dev.claude.testbridge.mixin.MultiPlayerGameModeAccessor;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.phys.AABB;
 import dev.claude.testbridge.mixin.MouseHandlerAccessor;
 import org.lwjgl.glfw.GLFW;
 import net.minecraft.core.BlockPos;
@@ -151,6 +155,14 @@ public final class BridgeOps {
 	/** Called at the start of every client tick (before key bindings are handled). */
 	public void onClientTickStart() {
 		clientTicks++;
+		BridgeHooks.attackStartedThisTick = false;
+		Minecraft tmc = mc();
+		if (!tmc.isWindowActive())
+			BridgeHooks.userPlaying = false; // alt-tabbed away: the cursor goes back to the user
+		if (tmc.mouseHandler.isMouseGrabbed() && !BridgeHooks.mayGrabMouse())
+			tmc.mouseHandler.releaseMouse();
+		if (attackActive)
+			attackTick(tmc);
 		if (!useHoldDone) {
 			Minecraft mc = mc();
 			if (clientTicks < useHoldUntil && mc.player != null) {
@@ -164,6 +176,215 @@ public final class BridgeOps {
 				useHoldDone = true;
 			}
 		}
+	}
+
+	// ---------------------------------------------------------------- attack / mine hold
+
+	private volatile boolean attackActive;
+	private volatile boolean attackDone = true;
+	private int attackTicks, attackMaxTicks;
+	private boolean attackUntilBroken, attackBroken;
+	private Vec3 attackLook;
+	private Entity attackEntity;
+	private BlockPos attackPos;
+	private BlockState attackBefore;
+	private float attackMaxProgress;
+	private int attackSwings;
+	private final List<Map<String, Object>> attackHits = new ArrayList<>();
+
+	/** Records an attacked entity (MultiPlayerGameModeMixin). */
+	public void recordAttack(Entity e) {
+		synchronized (attackHits) {
+			if (attackHits.size() >= 50)
+				return;
+			Map<String, Object> m = new LinkedHashMap<>();
+			m.put("id", e.getId());
+			m.put("type", String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType())));
+			m.put("name", e.getName().getString());
+			if (e instanceof LivingEntity le)
+				m.put("healthBefore", le.getHealth());
+			m.put("tick", attackTicks);
+			attackHits.add(m);
+		}
+	}
+
+	private void attackTick(Minecraft mc) {
+		if (mc.player == null || mc.level == null || mc.screen != null) {
+			stopAttack(mc);
+			return;
+		}
+		if (attackEntity != null && attackEntity.isAlive())
+			attackLook = attackEntity.getBoundingBox().getCenter();
+		if (attackLook != null)
+			lookAt(attackLook);
+		if (mc.gameMode != null)
+			attackMaxProgress = Math.max(attackMaxProgress, ((MultiPlayerGameModeAccessor) mc.gameMode).testbridge$getDestroyProgress());
+		if (mc.player.swinging && mc.player.swingTime == 0)
+			attackSwings++;
+		if (attackPos != null && !mc.level.getBlockState(attackPos).equals(attackBefore)) {
+			attackBroken = true;
+			if (attackUntilBroken) {
+				stopAttack(mc);
+				return;
+			}
+		}
+		if (attackTicks >= attackMaxTicks) {
+			stopAttack(mc);
+			return;
+		}
+		attackTicks++;
+		mc.options.keyAttack.setDown(true);
+		BridgeHooks.forceAttack = true;
+	}
+
+	private void stopAttack(Minecraft mc) {
+		mc.options.keyAttack.setDown(false);
+		BridgeHooks.forceAttack = false;
+		attackActive = false;
+		attackDone = true;
+	}
+
+	/**
+	 * mc_mine / mc_attack: presses and holds the attack key with the vanilla attack and mining logic running, looking
+	 * at a block (x,y,z), an entity (entity type id, nearest within 6 blocks) or whatever is under the crosshair.
+	 */
+	public Object attack(JsonObject b) throws Exception {
+		int holdTicks = Math.max(1, b.has("holdTicks") ? b.get("holdTicks").getAsInt() : 1);
+		boolean untilBroken = b.has("untilBroken") && b.get("untilBroken").getAsBoolean();
+		if (!attackDone)
+			throw new IllegalStateException("an attack is already running");
+		Map<String, Object> start = onRender(() -> {
+			Minecraft mc = mc();
+			if (mc.player == null || mc.gameMode == null || mc.level == null)
+				throw new IllegalStateException("not in a world");
+			if (mc.screen != null)
+				throw new IllegalStateException("a screen is open (" + mc.screen.getClass().getSimpleName() + "); close it first");
+			attackLook = null;
+			attackEntity = null;
+			attackPos = null;
+			if (b.has("entity")) {
+				String want = b.get("entity").getAsString();
+				Entity best = null;
+				double bestD = 36;
+				for (Entity e : mc.level.getEntities(mc.player, new AABB(mc.player.blockPosition()).inflate(6))) {
+					String id = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()));
+					if ((want.isEmpty() || id.equals(want) || id.endsWith(":" + want)) && e.isAlive()) {
+						double d = e.distanceToSqr(mc.player);
+						if (d < bestD) {
+							bestD = d;
+							best = e;
+						}
+					}
+				}
+				if (best == null)
+					throw new IllegalArgumentException("no living '" + want + "' within 6 blocks");
+				attackEntity = best;
+				attackLook = best.getBoundingBox().getCenter();
+			} else if (b.has("x") && b.has("y") && b.has("z")) {
+				attackPos = new BlockPos(b.get("x").getAsInt(), b.get("y").getAsInt(), b.get("z").getAsInt());
+				Direction face = Direction.byName(b.has("face") ? b.get("face").getAsString() : "");
+				attackLook = face == null ? Vec3.atCenterOf(attackPos)
+						: Vec3.atCenterOf(attackPos).add(face.getStepX() * 0.49, face.getStepY() * 0.49, face.getStepZ() * 0.49);
+			}
+			if (attackLook != null)
+				lookAt(attackLook);
+			mc.gameRenderer.pick(1.0F); // refresh the crosshair target now rather than next frame
+			if (attackPos == null && mc.hitResult instanceof BlockHitResult bhr && mc.hitResult.getType() == HitResult.Type.BLOCK)
+				attackPos = bhr.getBlockPos();
+			attackBefore = attackPos == null ? null : mc.level.getBlockState(attackPos);
+			Map<String, Object> m = new LinkedHashMap<>();
+			m.put("crosshair", describeHit(mc));
+			if (attackPos != null) {
+				m.put("pos", posList(attackPos));
+				m.put("blockBefore", attackBefore.toString());
+				m.put("distance", round(mc.player.getEyePosition().distanceTo(Vec3.atCenterOf(attackPos))));
+			}
+			if (attackEntity != null)
+				m.put("target", attackEntity.getName().getString() + " #" + attackEntity.getId());
+			m.put("mainHand", describe(mc.player.getMainHandItem()));
+			synchronized (attackHits) {
+				attackHits.clear();
+			}
+			attackTicks = 0;
+			attackMaxTicks = holdTicks;
+			attackUntilBroken = untilBroken;
+			attackBroken = false;
+			attackMaxProgress = 0;
+			attackSwings = 0;
+			((MinecraftAccessor) mc).testbridge$setMissTime(0);
+			mc.options.keyAttack.setDown(true);
+			KeyMapping.click(mc.options.keyAttack.getKey()); // the press: vanilla's startAttack (hit, or start mining)
+			BridgeHooks.forceAttack = true;
+			attackDone = false;
+			attackActive = true;
+			return m;
+		});
+		long deadline = System.currentTimeMillis() + holdTicks * 200L + 15_000;
+		while (!attackDone && System.currentTimeMillis() < deadline)
+			Thread.sleep(5);
+		if (!attackDone)
+			onRender(() -> {
+				stopAttack(mc());
+				return null;
+			});
+		awaitTicks(3); // let the server confirm or undo the break
+		return onRender(() -> {
+			Minecraft mc = mc();
+			Map<String, Object> out = ok();
+			out.putAll(start);
+			out.put("ticksHeld", attackTicks);
+			if (attackPos != null && mc.level != null) {
+				BlockState after = mc.level.getBlockState(attackPos);
+				out.put("blockAfter", after.toString());
+				out.put("broken", !after.equals(attackBefore));
+				out.put("maxDestroyProgress", round(attackMaxProgress));
+			}
+			out.put("swings", attackSwings);
+			List<Map<String, Object>> hits;
+			synchronized (attackHits) {
+				hits = new ArrayList<>(attackHits);
+			}
+			for (Map<String, Object> h : hits) {
+				Entity e = mc.level == null ? null : mc.level.getEntity((Integer) h.get("id"));
+				h.put("alive", e != null && e.isAlive());
+				if (e instanceof LivingEntity le)
+					h.put("healthAfter", le.getHealth());
+			}
+			out.put("entitiesHit", hits);
+			if (mc.player != null)
+				out.put("mainHandAfter", describe(mc.player.getMainHandItem()));
+			if (!BridgeHooks.attackHookActive)
+				out.put("warning", "The held-attack hook never ran (another mod may have replaced it); only the first press was sent.");
+			return out;
+		});
+	}
+
+	private static Object describeHit(Minecraft mc) {
+		HitResult hit = mc.hitResult;
+		if (hit == null)
+			return null;
+		if (hit instanceof BlockHitResult bhr && hit.getType() == HitResult.Type.BLOCK)
+			return "block " + posList(bhr.getBlockPos()) + " " + mc.level.getBlockState(bhr.getBlockPos());
+		if (hit instanceof net.minecraft.world.phys.EntityHitResult ehr)
+			return "entity " + ehr.getEntity().getName().getString() + " #" + ehr.getEntity().getId();
+		return "miss";
+	}
+
+	/** mc_grab: let the game grab the mouse for a human player (grab=true), or hand it back (grab=false). */
+	public Object grab(JsonObject b) throws Exception {
+		boolean want = !b.has("grab") || b.get("grab").getAsBoolean();
+		return onRender(() -> {
+			Minecraft mc = mc();
+			BridgeHooks.userPlaying = want;
+			if (want && mc.screen == null && mc.level != null)
+				mc.mouseHandler.grabMouse();
+			if (!want && mc.mouseHandler.isMouseGrabbed())
+				mc.mouseHandler.releaseMouse();
+			return ok("userPlaying", BridgeHooks.userPlaying, "mouseGrabbed", mc.mouseHandler.isMouseGrabbed(), "windowFocused", mc.isWindowActive(),
+					"note", want && !mc.mouseHandler.isMouseGrabbed()
+							? "The game only grabs the mouse while its window has focus and no screen is open; it will grab when you click into it."
+							: "");
+		});
 	}
 
 	/** Called after every rendered frame. */
@@ -261,6 +482,7 @@ public final class BridgeOps {
 			m.put("inWorld", mc.level != null);
 			m.put("paused", mc.isPaused());
 			m.put("mouseGrabbed", mc.mouseHandler.isMouseGrabbed());
+			m.put("userPlaying", BridgeHooks.userPlaying);
 			m.put("windowFocused", mc.isWindowActive());
 			m.put("fps", mc.getFps());
 			m.put("frameTimeMs", averageFrameMs());
@@ -511,7 +733,12 @@ public final class BridgeOps {
 	private void press(int button, int mods, boolean down) throws Exception {
 		onRender(() -> {
 			Minecraft mc = mc();
-			((MouseHandlerAccessor) mc.mouseHandler).testbridge$onPress(mc.getWindow().getWindow(), button, down ? GLFW.GLFW_PRESS : GLFW.GLFW_RELEASE, mods);
+			BridgeHooks.synthetic = true;
+			try {
+				((MouseHandlerAccessor) mc.mouseHandler).testbridge$onPress(mc.getWindow().getWindow(), button, down ? GLFW.GLFW_PRESS : GLFW.GLFW_RELEASE, mods);
+			} finally {
+				BridgeHooks.synthetic = false;
+			}
 			return null;
 		});
 	}
@@ -953,6 +1180,13 @@ public final class BridgeOps {
 				default -> throw new IllegalArgumentException("unknown key " + name);
 			};
 			k.setDown(down);
+			if (k == o.keyAttack && !attackActive) {
+				BridgeHooks.forceAttack = down; // keep mining while held, though the mouse isn't grabbed
+				if (down && mc().screen == null) {
+					((MinecraftAccessor) mc()).testbridge$setMissTime(0);
+					KeyMapping.click(k.getKey()); // the press itself (hit or start mining)
+				}
+			}
 			return ok("key", name, "down", down);
 		});
 	}

@@ -1,7 +1,9 @@
 package dev.claude.testbridge;
 
 import net.minecraft.client.GuiMessageTag;
+import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.Entity;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,7 +15,28 @@ public final class BridgeHooks {
 	/** GLFW key codes the bridge is holding down; InputConstants.isKeyDown reports them as pressed. */
 	public static final Set<Integer> VIRTUAL_KEYS = ConcurrentHashMap.newKeySet();
 
+	/** While true, the held attack key keeps mining even though the mouse isn't grabbed (see MinecraftMixin). */
+	public static volatile boolean forceAttack;
+	/** startAttack ran this tick (vanilla then skips continueAttack for that tick). Cleared at each tick start. */
+	public static volatile boolean attackStartedThisTick;
+	/** The held-attack hook ran at least once (false if another mod's mixin displaced it). */
+	public static volatile boolean attackHookActive;
+	/** True while the bridge itself feeds mouse buttons into MouseHandler, so they don't count as the user's. */
+	public static volatile boolean synthetic;
+	/** The user clicked into the focused window to play: the game may grab the mouse until the window loses focus. */
+	public static volatile boolean userPlaying;
+
 	private BridgeHooks() {
+	}
+
+	public static boolean mayGrabMouse() {
+		return Boolean.getBoolean("testbridge.allowMouseGrab") || (userPlaying && Minecraft.getInstance().isWindowActive());
+	}
+
+	public static void onAttackEntity(Entity target) {
+		BridgeOps o = ops;
+		if (o != null && target != null)
+			o.recordAttack(target);
 	}
 
 	public static boolean isVirtualKeyDown(int key) {

@@ -13,7 +13,7 @@ final class ClientBridge {
 	ClientBridge() {
 		FMLJavaModLoadingContext.get().getModEventBus().addListener((FMLClientSetupEvent e) -> e.enqueueWork(this::start));
 		BridgeHooks.ops = ops; // chat lines and action-bar text are recorded by ChatComponentMixin and GuiMixin
-		// Never hold the user's mouse cursor: the tool turns the player with mc_look instead.
+		// Never hold the user's mouse cursor (the tool turns the player with mc_look), unless the user is playing in it.
 		MinecraftForge.EVENT_BUS.addListener((TickEvent.ClientTickEvent e) -> {
 			if (e.phase == TickEvent.Phase.START)
 				ops.onClientTickStart();
@@ -28,7 +28,7 @@ final class ClientBridge {
 
 	private static void releaseMouse() {
 		Minecraft mc = Minecraft.getInstance();
-		if (mc.mouseHandler.isMouseGrabbed())
+		if (mc.mouseHandler.isMouseGrabbed() && !BridgeHooks.mayGrabMouse())
 			mc.mouseHandler.releaseMouse();
 	}
 

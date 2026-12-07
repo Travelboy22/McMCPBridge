@@ -9,4 +9,7 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface MinecraftAccessor {
 	@Accessor("rightClickDelay")
 	void testbridge$setRightClickDelay(int ticks);
+
+	@Accessor("missTime")
+	void testbridge$setMissTime(int ticks);
 }

@@ -4,6 +4,6 @@
   "refmap": "testbridge.refmap.json",
   "package": "dev.claude.testbridge.mixin",
   "compatibilityLevel": "JAVA_17",
-  "client": ["MouseHandlerMixin", "MouseHandlerAccessor", "MinecraftAccessor", "InputConstantsMixin", "ChatComponentMixin", "GuiMixin"],
+  "client": ["MouseHandlerMixin", "MouseHandlerAccessor", "MinecraftAccessor", "InputConstantsMixin", "ChatComponentMixin", "GuiMixin", "MinecraftMixin", "MultiPlayerGameModeAccessor", "MultiPlayerGameModeMixin"],
   "injectors": { "defaultRequire": 1 }
 }

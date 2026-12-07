@@ -269,6 +269,18 @@ def tool_use_block(args):
     return res
 
 
+def tool_attack(args, mine):
+    a = dict(args)
+    if mine:
+        a.setdefault("untilBroken", True)
+        a.setdefault("holdTicks", 600)
+    if a.get("teleport") and all(k in a for k in ("x", "y", "z")):
+        call("/command", {"command": "tp @s %s %s %s" % (a["x"] + 0.5, a["y"] + 1, a["z"] + 2.5), "waitMs": 300})
+        time.sleep(0.3)
+    return call("/attack", {k: a[k] for k in ("x", "y", "z", "face", "entity", "holdTicks", "untilBroken") if k in a},
+                timeout=hold_timeout(a))
+
+
 def screenshot_content(args):
     query = {"maxWidth": int(args.get("maxWidth", 960))}
     if args.get("width"):
@@ -303,7 +315,7 @@ TOOLS = [
     ("mc_attach", "Join a bridge client that is already running (started by another tool or session): lists them, or attaches by pid or project. Use only when asked; the client belongs to whoever started it.",
      S({"pid": INT, "project": STR}), tool_attach),
     ("mc_state", "Current client state: open screen, in-world flag, player position/rotation/dimension/game mode, held item, block under crosshair, "
-     "fps, frameTimeMs (average over the last 60 frames), lastFrameTimeMs, and window (width/height, framebuffer size, GUI scale and size, fullscreen, minimized, maximized).",
+     "userPlaying (a human has the mouse), fps, frameTimeMs (average over the last 60 frames), lastFrameTimeMs, and window (width/height, framebuffer size, GUI scale and size, fullscreen, minimized, maximized).",
      S(), lambda a: call("/state")),
     ("mc_screenshot", "Screenshot of the game window as a PNG image. maxWidth (default 960) only shrinks; width scales to exactly that width (up or down). "
      "path also saves the PNG to that file (folders are created, .png added if there is no extension); the image is still returned.",
@@ -356,8 +368,24 @@ TOOLS = [
      "Returns the screen that opened, the hold outcome, and chat and actionBar lines that appeared (e.g. TFC 'Found traces of...').",
      S({"x": INT, "y": INT, "z": INT, "face": STR, "hand": STR, "teleport": BOOL, "settleSeconds": NUM, "holdTicks": INT, "chatWaitMs": INT}, ["x", "y", "z"]),
      with_chat(tool_use_block, 0)),
+    ("mc_mine", "Mine a block in survival like a player holding left-click: looks at x,y,z (optionally a face), presses attack and keeps the vanilla mining logic "
+     "running each tick until the block breaks or holdTicks (default 600) runs out. Without x,y,z it mines whatever is under the crosshair. teleport=true first moves "
+     "the player to x+0.5, y+1, z+2.5 (default: stay put; reach is about 4.5 blocks). Returns ticksHeld, broken, blockBefore/blockAfter, maxDestroyProgress (0-1), "
+     "swings, the item before/after (durability shows in its name only), and chat and actionBar lines.",
+     S({"x": INT, "y": INT, "z": INT, "face": STR, "holdTicks": INT, "teleport": BOOL, "chatWaitMs": INT}),
+     with_chat(lambda a: tool_attack(a, True), 300)),
+    ("mc_attack", "Left-click like a player: press attack (hit an entity, or start mining a block) and hold it for holdTicks client ticks (default 1, a single click). "
+     "Aim with entity (type id such as 'minecraft:zombie' or 'zombie'; the nearest living one within 6 blocks, followed while held) or x,y,z, else whatever is under "
+     "the crosshair. Holding doesn't repeat hits on entities (a player has to click again): call it again after the attack cooldown. Returns entitiesHit with health "
+     "before/after and alive, plus the block fields of mc_mine when aiming at a block.",
+     S({"entity": STR, "x": INT, "y": INT, "z": INT, "face": STR, "holdTicks": INT, "chatWaitMs": INT}),
+     with_chat(lambda a: tool_attack(a, False), 300)),
+    ("mc_grab", "Let a human play in this bridge client: grab=true (default) lets the game capture the mouse (only while its window has focus and no screen is open), "
+     "grab=false hands it back. A real click into the focused game window does the same as grab=true, and alt-tabbing away releases it; the bridge never grabs on its own.",
+     S({"grab": BOOL}), lambda a: call("/grab", a)),
     ("mc_look", "Turn the player: either yaw+pitch, or look at a point x,y,z.", S({"yaw": NUM, "pitch": NUM, "x": NUM, "y": NUM, "z": NUM}), lambda a: call("/look", a)),
-    ("mc_hold", "Hold (down=true, default) or release (down=false) a player key: sneak, sprint, jump, forward, back, left, right, use, attack. Held keys act like a real player holding them (e.g. sneak + mc_use_block = sneak-right-click).",
+    ("mc_hold", "Hold (down=true, default) or release (down=false) a player key: sneak, sprint, jump, forward, back, left, right, use, attack. Held keys act like a real player holding them (e.g. sneak + mc_use_block = sneak-right-click). "
+     "Holding attack presses left-click once (hit or start mining) and keeps mining whatever is under the crosshair until released; mc_mine and mc_attack do the same with a result.",
      S({"key": STR, "down": BOOL}, ["key"]), with_chat(lambda a: call("/hold", a), 100)),
     ("mc_use_item", "Use the held item in the air (right-click without a target block). hand: main (default) or off. "
      "holdTicks keeps the use key held that many client ticks, then releases (eat: 32+, bow: 20 for full draw, TFC firestarter: ~75 while looking at the block). "
