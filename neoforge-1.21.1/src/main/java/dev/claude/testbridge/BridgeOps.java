@@ -163,6 +163,10 @@ public final class BridgeOps {
 			tmc.mouseHandler.releaseMouse();
 		if (attackActive)
 			attackTick(tmc);
+		boolean hasLevel = tmc.level != null;
+		if (hadLevel && !hasLevel)
+			releaseAllRaw("left the world"); // never leave a key stuck down across a disconnect
+		hadLevel = hasLevel;
 		if (!useHoldDone) {
 			Minecraft mc = mc();
 			if (clientTicks < useHoldUntil && mc.player != null) {
@@ -387,6 +391,36 @@ public final class BridgeOps {
 		});
 	}
 
+	public long frameCount() {
+		return frames;
+	}
+
+	/** /waitticks: returns after n client ticks (used between a raw key press and a screenshot). */
+	public Object waitTicks(JsonObject b) throws Exception {
+		int n = Math.max(0, b.has("ticks") ? b.get("ticks").getAsInt() : 1);
+		awaitTicks(n);
+		return ok("ticks", n);
+	}
+
+	// ---------------------------------------------------------------- raw keys held across calls
+
+	/** Raw keys pressed with mc_key down=true and not released yet, in press order. */
+	private final List<Integer> rawHeld = new java.util.concurrent.CopyOnWriteArrayList<>();
+	private boolean hadLevel;
+
+	private void releaseAllRaw(String why) {
+		if (rawHeld.isEmpty())
+			return;
+		List<Integer> keys = new ArrayList<>(rawHeld);
+		for (int i = keys.size() - 1; i >= 0; i--) {
+			int code = keys.get(i);
+			sendKey(code, GLFW.GLFW_RELEASE, 0);
+			BridgeHooks.VIRTUAL_KEYS.remove(code);
+		}
+		rawHeld.clear();
+		TestBridgeLog.info("Released held keys " + keys + " (" + why + ")");
+	}
+
 	/** Called after every rendered frame. */
 	public void onRenderFrame() {
 		long now = System.nanoTime();
@@ -483,6 +517,7 @@ public final class BridgeOps {
 			m.put("paused", mc.isPaused());
 			m.put("mouseGrabbed", mc.mouseHandler.isMouseGrabbed());
 			m.put("userPlaying", BridgeHooks.userPlaying);
+			m.put("rawKeysHeld", new ArrayList<>(rawHeld));
 			m.put("windowFocused", mc.isWindowActive());
 			m.put("fps", mc.getFps());
 			m.put("frameTimeMs", averageFrameMs());
@@ -743,6 +778,52 @@ public final class BridgeOps {
 		});
 	}
 
+	/** mc_hover: moves the cursor to x,y (or a slot's centre), lets frames render, and returns the tooltip drawn there as text. */
+	public Object hover(JsonObject b) throws Exception {
+		int waitFrames = Math.max(1, b.has("waitFrames") ? b.get("waitFrames").getAsInt() : 3);
+		double[] pt = onRender(() -> {
+			Minecraft mc = mc();
+			if (mc.screen == null)
+				throw new IllegalStateException("no screen open (tooltips only show on screens; open the inventory or a container first)");
+			if (b.has("slot")) {
+				if (!(mc.screen instanceof AbstractContainerScreen<?> acs))
+					throw new IllegalStateException("slot needs a container screen");
+				int idx = b.get("slot").getAsInt();
+				for (Slot sl : acs.getMenu().slots)
+					if (sl.index == idx)
+						return new double[] { acs.getGuiLeft() + sl.x + 8, acs.getGuiTop() + sl.y + 8 };
+				throw new IllegalArgumentException("no slot " + idx);
+			}
+			if (!b.has("x") || !b.has("y"))
+				throw new IllegalArgumentException("give slot, or x and y");
+			return new double[] { b.get("x").getAsDouble(), b.get("y").getAsDouble() };
+		});
+		moveMouse(pt[0], pt[1]);
+		awaitFrames(1);
+		long since = frames;
+		awaitFrames(waitFrames);
+		return onRender(() -> {
+			Minecraft mc = mc();
+			boolean fresh = BridgeHooks.lastTooltipFrame >= since;
+			Map<String, Object> out = ok("x", pt[0], "y", pt[1], "tooltip", fresh ? BridgeHooks.lastTooltip : List.of());
+			if (mc.screen instanceof AbstractContainerScreen<?> acs) {
+				Slot hs = null;
+				for (Slot sl : acs.getMenu().slots)
+					if (pt[0] >= acs.getGuiLeft() + sl.x - 1 && pt[0] < acs.getGuiLeft() + sl.x + 17 && pt[1] >= acs.getGuiTop() + sl.y - 1
+							&& pt[1] < acs.getGuiTop() + sl.y + 17)
+						hs = sl;
+				if (hs != null) {
+					out.put("slot", hs.index);
+					out.put("item", describe(hs.getItem()));
+				}
+			}
+			out.put("rawKeysHeld", new ArrayList<>(rawHeld));
+			if (!fresh)
+				out.put("note", "No tooltip was drawn there.");
+			return out;
+		});
+	}
+
 	/** mc_drag: press at the first point, move through the rest, release at the last. */
 	public Object drag(JsonObject b) throws Exception {
 		List<double[]> pts = new ArrayList<>();
@@ -854,13 +935,17 @@ public final class BridgeOps {
 	public Object keyRaw(JsonObject b) throws Exception {
 		String spec = b.get("key").getAsString().trim();
 		List<Integer> codes = new ArrayList<>();
-		for (String part : spec.length() > 1 ? spec.split("\\+") : new String[] { spec })
-			if (!part.isBlank())
-				codes.add(keyCode(part.trim()));
-		if (codes.isEmpty())
-			throw new IllegalArgumentException("no key given");
+		boolean all = spec.equalsIgnoreCase("all");
+		if (!all)
+			for (String part : spec.length() > 1 ? spec.split("\\+") : new String[] { spec })
+				if (!part.isBlank())
+					codes.add(keyCode(part.trim()));
+		if (codes.isEmpty() && !(all && b.has("down") && !b.get("down").getAsBoolean()))
+			throw new IllegalArgumentException("no key given ('all' only works with down=false)");
 		int extraMods = b.has("modifiers") ? b.get("modifiers").getAsInt() : 0;
 		int holdTicks = b.has("holdTicks") ? b.get("holdTicks").getAsInt() : 0;
+		if (b.has("down"))
+			return keyRawHold(codes, b.get("down").getAsBoolean(), extraMods);
 		String screenBefore = onRender(() -> mc().screen == null ? null : mc().screen.getClass().getName());
 		int mods = extraMods;
 		try {
@@ -894,6 +979,45 @@ public final class BridgeOps {
 		awaitFrames(1);
 		String screenAfter = onRender(() -> mc().screen == null ? null : mc().screen.getClass().getName());
 		return ok("keys", codes, "mode", "raw", "screenBefore", screenBefore, "screenAfter", screenAfter);
+	}
+
+	/** down=true presses the keys and returns at once (they stay held); down=false releases them ("all": every held key). */
+	private Object keyRawHold(List<Integer> codes, boolean down, int extraMods) throws Exception {
+		List<Integer> changed = new ArrayList<>();
+		onRender(() -> {
+			if (down) {
+				int mods = extraMods;
+				for (int k : rawHeld)
+					mods |= modBit(k);
+				for (int code : codes) {
+					if (rawHeld.contains(code))
+						continue;
+					BridgeHooks.VIRTUAL_KEYS.add(code);
+					sendKey(code, GLFW.GLFW_PRESS, mods);
+					mods |= modBit(code);
+					rawHeld.add(code);
+					changed.add(code);
+				}
+			} else {
+				List<Integer> release = codes.isEmpty() ? new ArrayList<>(rawHeld) : codes;
+				for (int i = release.size() - 1; i >= 0; i--) {
+					int code = release.get(i);
+					if (!rawHeld.contains(code))
+						continue;
+					rawHeld.remove((Integer) code);
+					int mods = extraMods;
+					for (int k : rawHeld)
+						mods |= modBit(k);
+					sendKey(code, GLFW.GLFW_RELEASE, mods);
+					BridgeHooks.VIRTUAL_KEYS.remove(code);
+					changed.add(code);
+				}
+			}
+			return null;
+		});
+		awaitFrames(2);
+		String screen = onRender(() -> mc().screen == null ? null : mc().screen.getClass().getName());
+		return ok("mode", "raw", "down", down, "changed", changed, "rawKeysHeld", new ArrayList<>(rawHeld), "screen", screen);
 	}
 
 	private static void sendKey(int code, int action, int mods) {

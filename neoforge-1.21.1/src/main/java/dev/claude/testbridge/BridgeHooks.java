@@ -4,7 +4,13 @@ import net.minecraft.client.GuiMessageTag;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.client.gui.screens.inventory.tooltip.ClientTextTooltip;
+import net.minecraft.client.gui.screens.inventory.tooltip.ClientTooltipComponent;
 
+import dev.claude.testbridge.mixin.ClientTextTooltipAccessor;
+
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -27,6 +33,31 @@ public final class BridgeHooks {
 	public static volatile boolean userPlaying;
 
 	private BridgeHooks() {
+	}
+
+	/** The last tooltip drawn, as text lines (non-text parts as [ClassName]), and the frame it was drawn in. */
+	public static volatile List<String> lastTooltip = List.of();
+	public static volatile long lastTooltipFrame = -1;
+
+	public static void onTooltip(List<ClientTooltipComponent> components) {
+		BridgeOps o = ops;
+		if (o == null || components == null)
+			return;
+		List<String> lines = new ArrayList<>();
+		for (ClientTooltipComponent c : components) {
+			if (c instanceof ClientTextTooltip t) {
+				StringBuilder sb = new StringBuilder();
+				((ClientTextTooltipAccessor) t).testbridge$getText().accept((index, style, codePoint) -> {
+					sb.appendCodePoint(codePoint);
+					return true;
+				});
+				lines.add(sb.toString());
+			} else {
+				lines.add("[" + c.getClass().getSimpleName() + "]");
+			}
+		}
+		lastTooltip = lines;
+		lastTooltipFrame = o.frameCount();
 	}
 
 	public static boolean mayGrabMouse() {

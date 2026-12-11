@@ -269,6 +269,32 @@ def tool_use_block(args):
     return res
 
 
+def tool_key(args):
+    """mc_key; with raw + screenshotAfterTicks: press, wait, screenshot while held, wait the rest, release."""
+    n = args.get("screenshotAfterTicks")
+    if not (args.get("raw") and n is not None and "down" not in args):
+        return call("/key", args, timeout=hold_timeout(args))
+    base = {k: args[k] for k in ("key", "modifiers") if k in args}
+    base["raw"] = True
+    pressed = call("/key", dict(base, down=True))
+    try:
+        call("/waitticks", {"ticks": int(n)}, timeout=40 + int(n) * 0.2)
+        shot = screenshot_content({k: args[k] for k in ("maxWidth", "width", "path") if k in args})
+        rest = int(args.get("holdTicks", 0) or 0) - int(n)
+        if rest > 0:
+            call("/waitticks", {"ticks": rest}, timeout=40 + rest * 0.2)
+    finally:
+        released = call("/key", dict(base, down=False))
+    return {"ok": True, "mode": "raw", "pressed": pressed.get("changed"), "released": released.get("changed"),
+            "screenshotAfterTicks": int(n), "_content": shot}
+
+
+def tool_hold(args):
+    if args.get("raw"):
+        return call("/key", {"key": args["key"], "raw": True, "down": args.get("down", True)})
+    return call("/hold", args)
+
+
 def tool_attack(args, mine):
     a = dict(args)
     if mine:
@@ -343,8 +369,16 @@ TOOLS = [
      "raw=true sends it through the game's real GLFW key callback (KeyboardHandler.keyPress, press then release) and makes the key read as held for code that polls "
      "the raw key state, so F3, F2 (screenshot), F3 combos written 'f3+b' / 'f3+g', and mod keys such as GenViewer's J work. In raw mode 'a+b+c' presses in order and "
      "releases in reverse; holdTicks keeps them down that many client ticks. Raw keys don't type characters into text fields (use mc_type). "
-     "Returns chat and actionBar lines that appeared.",
-     S({"key": STR, "modifiers": INT, "raw": BOOL, "holdTicks": INT, "chatWaitMs": INT}, ["key"]), with_chat(lambda a: call("/key", a, timeout=hold_timeout(a)))),
+     "raw + down=true presses and returns at once, leaving the keys held (they read as held everywhere, e.g. Shift for 'hold Shift' tooltips) while "
+     "other calls (mc_screenshot, mc_state, mc_hover, mc_click) run; raw + down=false releases them (key 'all' releases every held key). Held keys are "
+     "listed in mc_state rawKeysHeld and released automatically when the world unloads. raw + screenshotAfterTicks=N (no down) presses, takes a "
+     "screenshot after N ticks (maxWidth/width/path as mc_screenshot), waits out holdTicks, then releases. Returns chat and actionBar lines that appeared.",
+     S({"key": STR, "modifiers": INT, "raw": BOOL, "down": BOOL, "holdTicks": INT, "screenshotAfterTicks": INT, "maxWidth": INT, "width": INT, "path": STR,
+        "chatWaitMs": INT}, ["key"]), with_chat(tool_key)),
+    ("mc_hover", "Hover the cursor over a slot (index from mc_screen) or GUI point x,y on the open screen, let frames render, and return the tooltip drawn "
+     "there as text lines (non-text parts such as images show as [ClassName]), plus the hovered slot's item. Hold Shift first with "
+     "mc_key {key:'shift', raw:true, down:true} to read 'hold Shift' tooltips; the cursor stays there, so a following mc_screenshot shows the tooltip.",
+     S({"slot": INT, "x": NUM, "y": NUM, "waitFrames": INT}), lambda a: call("/hover", a)),
     ("mc_type", "Type text into the focused text field of the open screen.", S({"text": STR}, ["text"]), lambda a: call("/type", a)),
     ("mc_slot", "Click a slot of the open container screen by slot index (from mc_screen). type: PICKUP (default), QUICK_MOVE (shift-click), THROW, SWAP, CLONE.",
      S({"slot": INT, "button": INT, "type": STR}, ["slot"]), with_chat(lambda a: call("/slot", a), 150)),
@@ -385,8 +419,9 @@ TOOLS = [
      S({"grab": BOOL}), lambda a: call("/grab", a)),
     ("mc_look", "Turn the player: either yaw+pitch, or look at a point x,y,z.", S({"yaw": NUM, "pitch": NUM, "x": NUM, "y": NUM, "z": NUM}), lambda a: call("/look", a)),
     ("mc_hold", "Hold (down=true, default) or release (down=false) a player key: sneak, sprint, jump, forward, back, left, right, use, attack. Held keys act like a real player holding them (e.g. sneak + mc_use_block = sneak-right-click). "
-     "Holding attack presses left-click once (hit or start mining) and keeps mining whatever is under the crosshair until released; mc_mine and mc_attack do the same with a result.",
-     S({"key": STR, "down": BOOL}, ["key"]), with_chat(lambda a: call("/hold", a), 100)),
+     "Holding attack presses left-click once (hit or start mining) and keeps mining whatever is under the crosshair until released; mc_mine and mc_attack do the same with a result. "
+     "raw=true instead holds any keyboard key through the real key path (shift, ctrl, alt, f3, a letter...), like mc_key raw with down; note that 'shift' without raw is the sneak key binding.",
+     S({"key": STR, "down": BOOL, "raw": BOOL}, ["key"]), with_chat(tool_hold, 100)),
     ("mc_use_item", "Use the held item in the air (right-click without a target block). hand: main (default) or off. "
      "holdTicks keeps the use key held that many client ticks, then releases (eat: 32+, bow: 20 for full draw, TFC firestarter: ~75 while looking at the block). "
      "Returns the hold outcome and chat and actionBar lines that appeared.",
@@ -419,7 +454,8 @@ def handle(msg):
             if name == "mc_screenshot":
                 return {"content": screenshot_content(args)}
             result = TOOL_MAP[name][3](args)
-            return {"content": [{"type": "text", "text": json.dumps(result, indent=1)}]}
+            extra = result.pop("_content", []) if isinstance(result, dict) else []
+            return {"content": [{"type": "text", "text": json.dumps(result, indent=1)}] + extra}
         except Exception as e:
             return {"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True}
     if mid is None:
