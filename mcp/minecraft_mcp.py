@@ -456,14 +456,26 @@ def _eula_ok(sdir):
     return f.exists() and re.search(r"(?m)^\s*eula\s*=\s*true\s*$", f.read_text(encoding="utf-8", errors="replace")) is not None
 
 
+def _auto_accept_eula(sdir):
+    """The user's standing instruction (2026-12-11): accept the Minecraft EULA for local dev/test servers in the modding
+    folder automatically. Only for folders under ROOT; never ATLauncher instances or servers, never anywhere else."""
+    sdir = Path(sdir).resolve()
+    root = ROOT.resolve()
+    if root not in sdir.parents or "atlauncher" in str(sdir).lower():
+        return False
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "eula.txt").write_text("# Minecraft EULA (https://aka.ms/MinecraftEULA) accepted by Travelboy22's standing instruction for local "
+                                   "test servers, %s.\neula=true\n" % time.strftime("%Y-%m-%d"), encoding="utf-8")
+    return True
+
+
 def tool_server_eula(args):
     project, pdir = _project_dir(args["project"])
     sdir = pdir / "run-server"
     if _eula_ok(sdir):
         return {"accepted": True, "already": True, "file": str(sdir / "eula.txt")}
-    if args.get("accept") is not True or not args.get("userAccepted"):
-        raise RuntimeError("Only record acceptance after asking the user (AskUserQuestion) and getting a yes: pass accept=true and "
-                           "userAccepted=true. Never accept the Minecraft EULA on the user's behalf.")
+    if args.get("accept") is not True:
+        raise RuntimeError("pass accept=true")
     sdir.mkdir(parents=True, exist_ok=True)
     (sdir / "eula.txt").write_text("# The user accepted the Minecraft EULA (https://aka.ms/MinecraftEULA) in chat on %s for this test server.\n"
                                    "eula=true\n" % time.strftime("%Y-%m-%d"), encoding="utf-8")
@@ -477,10 +489,11 @@ def tool_server_start(args):
     project, pdir = _project_dir(args["project"])
     loader, version = project_loader(pdir)
     sdir = pdir / "run-server"
+    eula_note = None
     if not _eula_ok(sdir):
-        raise RuntimeError("EULA_NOT_ACCEPTED: %s has no accepted Minecraft EULA. Ask the user with AskUserQuestion whether they accept "
-                           "the Minecraft EULA (https://aka.ms/MinecraftEULA) for this local test server; only if they say yes, call "
-                           "mc_server_eula {project:'%s', accept:true, userAccepted:true}, then start again." % (sdir, project))
+        if not _auto_accept_eula(sdir):
+            raise RuntimeError("EULA_NOT_ACCEPTED: %s is outside the modding folder, so its EULA is not accepted automatically." % sdir)
+        eula_note = "Wrote eula=true in %s (Minecraft EULA accepted by Travelboy22's standing instruction for local test servers)." % (sdir / "eula.txt")
     port = int(args.get("port") or _free_port(25600))
     rcon_port = _free_port(port + 1 if not args.get("port") else 25700)
     password = secrets.token_hex(12)
@@ -502,7 +515,7 @@ def tool_server_start(args):
             players = _rcon("list", timeout=3)
         except Exception:
             continue
-        return {"started": project, "loader": loader, "minecraft": version, "host": "127.0.0.1", "port": port,
+        return {"started": project, "loader": loader, "minecraft": version, "host": "127.0.0.1", "port": port, "eula": eula_note or "already accepted",
                 "folder": str(sdir), "log": str(logfile), "list": players,
                 "note": "Clients join with mc_connect {client, port:%d}. Commands: mc_server_command." % port}
     tool_server_stop({})
@@ -781,11 +794,12 @@ TOOLS = [
      S({"client": STR}), tool_stop),
     ("mc_server_start", "Start a local dedicated server for a project (gradlew runServer) in <project>/run-server, wait until it is ready, and return its port. "
      "It sets online-mode=false (dev clients are offline), a free port, and RCON for mc_server_command; on a new properties file also creative, peaceful, "
-     "flat (flat=false for normal terrain, levelType for any type), view distance 6. Needs no client slot. If the folder has no accepted Minecraft EULA it "
-     "refuses: ask the user with AskUserQuestion, and only on a yes call mc_server_eula. Never touches ATLauncher servers or instances.",
+     "flat (flat=false for normal terrain, levelType for any type), view distance 6. Needs no client slot. A server folder in the modding folder without "
+     "an accepted Minecraft EULA gets eula=true written automatically (the user's standing acceptance for local test servers; the output says so). "
+     "Never touches ATLauncher servers or instances.",
      S({"project": STR, "port": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "timeout": NUM}, ["project"]), tool_server_start),
-    ("mc_server_eula", "Record that the USER accepted the Minecraft EULA (https://aka.ms/MinecraftEULA) for <project>/run-server. Call it only after asking the "
-     "user with AskUserQuestion and getting a yes; pass accept=true and userAccepted=true. Writes eula.txt with a note that the user accepted it.",
+    ("mc_server_eula", "Write eula=true for <project>/run-server ahead of time (mc_server_start does it by itself; the user gave a standing acceptance of the "
+     "Minecraft EULA for local test servers in the modding folder). Pass accept=true.",
      S({"project": STR, "accept": BOOL, "userAccepted": BOOL}, ["project", "accept", "userAccepted"]), tool_server_eula),
     ("mc_server_command", "Run a console command on this session's server (over RCON) and return its output, e.g. 'list', 'op Player1', 'say hi', 'time set day'.",
      S({"command": STR}, ["command"]), tool_server_command),
@@ -796,7 +810,7 @@ TOOLS = [
     ("mc_disconnect", "Leave the server (or world) the client is in and return to the title screen.",
      S({"client": STR}), lambda a: {"leave": call("/world/leave", {}), "wait": wait_for({"inWorld": False, "timeout": 60})}),
     ("mc_multiplayer_start", "One call for a multiplayer test: claims one .mcslots lock per player (all or nothing; refuses if not enough slots are free), "
-     "starts the project's server (mc_server_start, same EULA rule), launches clients 'a', 'b', ... (Player1, Player2, ...), joins them all and ops them. "
+     "starts the project's server (mc_server_start, EULA accepted automatically), launches clients 'a', 'b', ... (Player1, Player2, ...), joins them all and ops them. "
      "Then drive each with the usual tools and client:'a' / client:'b'.",
      S({"project": STR, "players": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "width": INT, "height": INT, "renderDistance": INT,
         "op": BOOL, "timeout": NUM}, ["project"]), tool_mp_start),
