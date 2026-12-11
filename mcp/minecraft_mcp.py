@@ -10,6 +10,10 @@ copying the matching bridge jar into that project's run/mods folder.
 import base64
 import json
 import os
+import re
+import secrets
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -34,6 +38,19 @@ BRIDGE_JARS = {
 }
 
 _launched = {}  # project -> Popen
+# Named clients this session launched (mc_launch with client), in launch order: id -> info dict.
+_clients = {}
+# The client the current tool call is for (its 'client' argument), or None for the default one.
+_client = None
+_server = None  # the dedicated server this session started (mc_server_start)
+SLOTS_DIR = ROOT / ".mcslots"
+MAX_SLOTS = 2  # FINAL-RELEASE.md section 0: at most 2 Minecraft clients at once across all sessions
+INIT_SCRIPT = Path(__file__).resolve().parent / "testbridge-run.init.gradle"
+# Multiplayer clients are lighter by default: two clients plus a server is heavy.
+MP_OPTIONS = {"renderDistance": "5", "simulationDistance": "5", "maxFps": "60", "graphicsMode": "0", "particles": "1",
+              "pauseOnLostFocus": "false", "onboardAccessibility": "false", "tutorialStep": "none", "soundCategory_music": "0.0",
+              "skipMultiplayerWarning": "true", "joinedFirstServer": "true"}
+MP_WINDOW = (854, 480)
 
 
 def log(*a):
@@ -42,11 +59,34 @@ def log(*a):
 
 # ------------------------------------------------------------------ bridge HTTP
 
+def _safe_id(c):
+    c = str(c).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", c):
+        raise RuntimeError("client ids are 1-16 letters, digits, '-' or '_' (e.g. 'a', 'b')")
+    return c
+
+
+def client_state_file(c):
+    return STATE_DIR / ("mcp-%d-%s.json" % (os.getpid(), _safe_id(c)))
+
+
+def state_file(client=None):
+    """The bridge file of the client a call is for: the named one, else the default (unnamed) client, else the first named one."""
+    c = client if client is not None else _client
+    if c:
+        return client_state_file(c)
+    if STATE_FILE.exists() or not _clients:
+        return STATE_FILE
+    return _clients[next(iter(_clients))]["state"]
+
+
 def bridge_info():
-    if not STATE_FILE.exists():
-        raise RuntimeError("This session has no running test bridge. Start a client with mc_launch, or join one that "
-                           "is already running with mc_attach.")
-    return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    f = state_file()
+    if not f.exists():
+        which = (" for client '%s'" % _client) if _client else ""
+        raise RuntimeError("This session has no running test bridge%s. Start a client with mc_launch, or join one that "
+                           "is already running with mc_attach." % which)
+    return json.loads(f.read_text(encoding="utf-8"))
 
 
 def call(path, body=None, query=None, raw=False, timeout=40):
@@ -90,6 +130,150 @@ def project_loader(pdir: Path):
     return loader, pdir.name
 
 
+def _locks():
+    SLOTS_DIR.mkdir(exist_ok=True)
+    return sorted(SLOTS_DIR.glob("*.lock"))
+
+
+def claim_slots(names):
+    """Creates one .mcslots lock per name, all or none; refuses when that would exceed MAX_SLOTS."""
+    have = [l for l in _locks()]
+    mine = [SLOTS_DIR / (n + ".lock") for n in names]
+    new = [m for m in mine if not m.exists()]
+    if len(have) + len(new) > MAX_SLOTS:
+        others = [l.name for l in have if l not in mine]
+        stale = [l.name for l in have if time.time() - l.stat().st_mtime > 1800]
+        raise RuntimeError("Not enough free Minecraft client slots: this needs %d, %d of %d are taken (%s)%s. Wait until another "
+                           "session closes its client (FINAL-RELEASE.md section 0)." % (
+                               len(new), len(have), MAX_SLOTS, ", ".join(others) or "-",
+                               "; older than 30 min: " + ", ".join(stale) if stale else ""))
+    for m in new:
+        m.write_text("testbridge MCP pid %d, %s\n" % (os.getpid(), time.strftime("%Y-%m-%dT%H:%M:%S")), encoding="utf-8")
+    return [m.name for m in new]
+
+
+def release_slots(names):
+    for n in names:
+        try:
+            (SLOTS_DIR / (n + ".lock")).unlink()
+        except OSError:
+            pass
+
+
+def _slot_name(pdir, client):
+    return "%s-%s-mp-%s" % (pdir.parent.name, pdir.name, client)
+
+
+def _write_options(run_dir, extra):
+    f = run_dir / "options.txt"
+    lines = f.read_text(encoding="utf-8", errors="replace").splitlines() if f.exists() else []
+    keys = {l.split(":", 1)[0]: i for i, l in enumerate(lines) if ":" in l}
+    for k, v in extra.items():
+        if k in keys:
+            lines[keys[k]] = "%s:%s" % (k, v)
+        else:
+            lines.append("%s:%s" % (k, v))
+    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def gradle_run(pdir, task, run_dir, logfile, env_extra):
+    """Starts gradlew <task> with the init script that points the run at run_dir (and passes extra program args)."""
+    env = dict(os.environ)
+    if JDK21:
+        env["JAVA_HOME"] = str(JDK21)
+    env.update({"TESTBRIDGE_RUN_TASK": task, "TESTBRIDGE_RUN_DIR": str(run_dir)})
+    env.update(env_extra)
+    logf = open(logfile, "w", encoding="utf-8", errors="replace")
+    return subprocess.Popen([str(pdir / "gradlew.bat"), task, "--console=plain", "-I", str(INIT_SCRIPT)], cwd=str(pdir), env=env,
+                            stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def launch_client(args, project, pdir, loader, version, jar):
+    """mc_launch with a client id: its own game folder (run-mp-<id>), player name, bridge file and slot lock."""
+    global _client
+    c = _safe_id(args["client"])
+    prev = _client
+    _client = c
+    try:
+        return _launch_client(args, project, pdir, loader, version, jar, c)
+    finally:
+        _client = prev
+
+
+def _launch_client(args, project, pdir, loader, version, jar, c):
+    if c in _clients and _clients[c]["popen"].poll() is None:
+        raise RuntimeError("Client '%s' is already running; mc_stop {client:'%s'} first." % (c, c))
+    sf = client_state_file(c)
+    if sf.exists():
+        sf.unlink()
+    n = (ord(c.lower()) - 96) if len(c) == 1 and c.isalpha() else len(_clients) + 1
+    user = args.get("username") or "Player%d" % n
+    run_dir = pdir / ("run-mp-%s" % c)
+    (run_dir / "mods").mkdir(parents=True, exist_ok=True)
+    for old in (run_dir / "mods").glob("testbridge-*.jar"):
+        old.unlink()
+    (run_dir / "mods" / jar).write_bytes((BRIDGE_DIST / jar).read_bytes())
+    opts = dict(MP_OPTIONS)
+    if args.get("renderDistance"):
+        opts["renderDistance"] = str(int(args["renderDistance"]))
+    _write_options(run_dir, opts)
+    width = int(args.get("width") or MP_WINDOW[0])
+    height = int(args.get("height") or MP_WINDOW[1])
+    slot = _slot_name(pdir, c)
+    claimed = [] if args.get("_slotsClaimed") else claim_slots([slot])
+    logfile = pdir / ("mcp-client-%s.log" % c)
+    try:
+        STATE_DIR.mkdir(exist_ok=True)
+        p = gradle_run(pdir, "runClient", run_dir, logfile, {
+            "TESTBRIDGE_STATE_FILE": str(sf), "TESTBRIDGE_USERNAME": user,
+            "TESTBRIDGE_PROGRAM_ARGS": "--width\n%d\n--height\n%d" % (width, height)})
+        _clients[c] = {"state": sf, "popen": p, "project": project, "slot": slot, "username": user, "runDir": str(run_dir)}
+        deadline = time.time() + float(args.get("timeout", 420))
+        while time.time() < deadline:
+            time.sleep(3)
+            if p.poll() is not None:
+                tail = logfile.read_text(encoding="utf-8", errors="replace")[-3000:]
+                raise RuntimeError("runClient for client '%s' exited with code %s before the bridge started.\n%s" % (c, p.returncode, tail))
+            if sf.exists():
+                try:
+                    st = call("/state", timeout=3)
+                except Exception:
+                    continue
+                if st.get("loading"):
+                    continue
+                return {"launched": project, "client": c, "player": st.get("playerName"), "loader": loader, "minecraft": version,
+                        "runDir": str(run_dir), "slotLock": slot, "state": st, "log": str(logfile)}
+        raise RuntimeError("Timed out waiting for client '%s' to start (see %s)" % (c, logfile))
+    except Exception:
+        stop_client(c)
+        release_slots(claimed)
+        raise
+
+
+def stop_client(c):
+    info = _clients.pop(c, None)
+    sf = client_state_file(c)
+    stopped = []
+    if sf.exists():
+        try:
+            pid = json.loads(sf.read_text(encoding="utf-8")).get("pid")
+            if pid:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+                stopped.append(pid)
+        except Exception as e:
+            log("stop:", e)
+        try:
+            sf.unlink()
+        except OSError:
+            pass
+    if info:
+        if info["popen"].poll() is None:
+            subprocess.run(["taskkill", "/PID", str(info["popen"].pid), "/T", "/F"], capture_output=True)
+        release_slots([info["slot"]])
+    return stopped
+
+
 def tool_launch(args):
     project = args["project"].replace("\\", "/").strip("/")
     pdir = (ROOT / project).resolve()
@@ -99,6 +283,8 @@ def tool_launch(args):
     jar = BRIDGE_JARS.get((loader, version))
     if not jar or not (BRIDGE_DIST / jar).exists():
         raise RuntimeError("No bridge jar for %s %s in %s" % (loader, version, BRIDGE_DIST))
+    if args.get("client"):
+        return launch_client(args, project, pdir, loader, version, jar)
     mods = pdir / "run" / "mods"
     mods.mkdir(parents=True, exist_ok=True)
     for old in mods.glob("testbridge-*.jar"):
@@ -163,7 +349,12 @@ def tool_attach(args):
 
 
 def tool_stop(args):
+    if args.get("client"):
+        c = _safe_id(args["client"])
+        return {"stopped": stop_client(c), "client": c}
     stopped = []
+    for c in list(_clients):
+        stopped += stop_client(c)
     if STATE_FILE.exists():
         try:
             pid = bridge_info().get("pid")
@@ -181,6 +372,251 @@ def tool_stop(args):
             subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
         _launched.pop(proj, None)
     return {"stopped": stopped}
+
+
+# ------------------------------------------------------------------ dedicated server (multiplayer tests)
+
+def _free_port(start):
+    for port in range(start, start + 200):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sk:
+            try:
+                sk.bind(("0.0.0.0", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError("no free port from %d" % start)
+
+
+def _rcon(cmd, timeout=20):
+    if not _server:
+        raise RuntimeError("This session has no running server. Start one with mc_server_start.")
+    with socket.create_connection(("127.0.0.1", _server["rconPort"]), timeout=timeout) as sk:
+        def send(rid, kind, body):
+            data = body.encode("utf-8")
+            sk.sendall(struct.pack("<iii", len(data) + 10, rid, kind) + data + b"\x00\x00")
+
+        def recv():
+            head = b""
+            while len(head) < 4:
+                chunk = sk.recv(4 - len(head))
+                if not chunk:
+                    raise RuntimeError("RCON connection closed")
+                head += chunk
+            (n,) = struct.unpack("<i", head)
+            body = b""
+            while len(body) < n:
+                chunk = sk.recv(n - len(body))
+                if not chunk:
+                    raise RuntimeError("RCON connection closed")
+                body += chunk
+            rid, kind = struct.unpack("<ii", body[:8])
+            return rid, body[8:-2].decode("utf-8", errors="replace")
+
+        send(1, 3, _server["rconPassword"])
+        rid, _ = recv()
+        if rid == -1:
+            raise RuntimeError("RCON login refused")
+        send(2, 2, cmd)
+        _, out = recv()
+        return re.sub(r"\u00a7.", "", out)
+
+
+def _server_props(sdir, args, port, rcon_port, password):
+    f = sdir / "server.properties"
+    lines = f.read_text(encoding="utf-8", errors="replace").splitlines() if f.exists() else []
+    keys = {l.split("=", 1)[0]: i for i, l in enumerate(lines) if "=" in l and not l.startswith("#")}
+    forced = {"server-port": port, "online-mode": "false", "enable-rcon": "true", "rcon.port": rcon_port, "rcon.password": password,
+              "server-ip": "", "enforce-secure-profile": "false"}
+    defaults = {"motd": "Claude test bridge server", "gamemode": args.get("gameMode", "creative"), "difficulty": "peaceful",
+                "spawn-protection": "0", "view-distance": "6", "simulation-distance": "6", "max-players": "4",
+                "level-type": "minecraft:flat" if args.get("flat", True) else "minecraft:normal", "spawn-monsters": "false",
+                "sync-chunk-writes": "false", "allow-flight": "true"}
+    if args.get("levelType"):
+        forced["level-type"] = args["levelType"]
+    for k, v in list(forced.items()) + [(k, v) for k, v in defaults.items() if k not in keys]:
+        line = "%s=%s" % (k, v)
+        if k in keys:
+            lines[keys[k]] = line
+        else:
+            keys[k] = len(lines)
+            lines.append(line)
+    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _project_dir(project):
+    project = project.replace("\\", "/").strip("/")
+    pdir = (ROOT / project).resolve()
+    if not (pdir / "gradlew.bat").exists():
+        raise RuntimeError("%s is not a Gradle project folder under %s" % (project, ROOT))
+    return project, pdir
+
+
+def _eula_ok(sdir):
+    f = sdir / "eula.txt"
+    return f.exists() and re.search(r"(?m)^\s*eula\s*=\s*true\s*$", f.read_text(encoding="utf-8", errors="replace")) is not None
+
+
+def tool_server_eula(args):
+    project, pdir = _project_dir(args["project"])
+    sdir = pdir / "run-server"
+    if _eula_ok(sdir):
+        return {"accepted": True, "already": True, "file": str(sdir / "eula.txt")}
+    if args.get("accept") is not True or not args.get("userAccepted"):
+        raise RuntimeError("Only record acceptance after asking the user (AskUserQuestion) and getting a yes: pass accept=true and "
+                           "userAccepted=true. Never accept the Minecraft EULA on the user's behalf.")
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "eula.txt").write_text("# The user accepted the Minecraft EULA (https://aka.ms/MinecraftEULA) in chat on %s for this test server.\n"
+                                   "eula=true\n" % time.strftime("%Y-%m-%d"), encoding="utf-8")
+    return {"accepted": True, "file": str(sdir / "eula.txt"), "note": "Recorded that the user accepted the Minecraft EULA."}
+
+
+def tool_server_start(args):
+    global _server
+    if _server and _server["popen"].poll() is None:
+        raise RuntimeError("This session's server is already running (%s, port %d); mc_server_stop first." % (_server["project"], _server["port"]))
+    project, pdir = _project_dir(args["project"])
+    loader, version = project_loader(pdir)
+    sdir = pdir / "run-server"
+    if not _eula_ok(sdir):
+        raise RuntimeError("EULA_NOT_ACCEPTED: %s has no accepted Minecraft EULA. Ask the user with AskUserQuestion whether they accept "
+                           "the Minecraft EULA (https://aka.ms/MinecraftEULA) for this local test server; only if they say yes, call "
+                           "mc_server_eula {project:'%s', accept:true, userAccepted:true}, then start again." % (sdir, project))
+    port = int(args.get("port") or _free_port(25600))
+    rcon_port = _free_port(port + 1 if not args.get("port") else 25700)
+    password = secrets.token_hex(12)
+    _server_props(sdir, args, port, rcon_port, password)
+    logfile = pdir / "mcp-server.log"
+    p = gradle_run(pdir, "runServer", sdir, logfile, {})
+    _server = {"project": project, "pdir": pdir, "popen": p, "port": port, "rconPort": rcon_port, "rconPassword": password,
+               "log": logfile, "loader": loader, "minecraft": version}
+    STATE_DIR.mkdir(exist_ok=True)
+    (STATE_DIR / ("server-%d.json" % os.getpid())).write_text(json.dumps({k: str(v) for k, v in _server.items() if k != "popen"}), encoding="utf-8")
+    deadline = time.time() + float(args.get("timeout", 480))
+    while time.time() < deadline:
+        time.sleep(3)
+        if p.poll() is not None:
+            tail = logfile.read_text(encoding="utf-8", errors="replace")[-3000:]
+            _server = None
+            raise RuntimeError("runServer exited with code %s before it was ready.\n%s" % (p.returncode, tail))
+        try:
+            players = _rcon("list", timeout=3)
+        except Exception:
+            continue
+        return {"started": project, "loader": loader, "minecraft": version, "host": "127.0.0.1", "port": port,
+                "folder": str(sdir), "log": str(logfile), "list": players,
+                "note": "Clients join with mc_connect {client, port:%d}. Commands: mc_server_command." % port}
+    tool_server_stop({})
+    raise RuntimeError("Timed out waiting for the server (see %s)" % logfile)
+
+
+def tool_server_command(args):
+    cmd = args["command"].strip().lstrip("/")
+    return {"command": cmd, "output": _rcon(cmd)}
+
+
+def tool_server_stop(args):
+    global _server
+    if not _server:
+        return {"stopped": False, "note": "no server running in this session"}
+    srv, p = _server, _server["popen"]
+    how = "rcon stop"
+    try:
+        _rcon("stop", timeout=5)
+    except Exception:
+        how = "killed"
+    deadline = time.time() + float(args.get("timeout", 60))
+    while p.poll() is None and time.time() < deadline:
+        time.sleep(1)
+        # gradle keeps running a moment after the game JVM exits
+    if p.poll() is None:
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
+        how += " + taskkill"
+    _server = None
+    try:
+        (STATE_DIR / ("server-%d.json" % os.getpid())).unlink()
+    except OSError:
+        pass
+    return {"stopped": True, "project": srv["project"], "how": how}
+
+
+def tool_server_status(args):
+    if not _server:
+        return {"running": False}
+    alive = _server["popen"].poll() is None
+    out = {"running": alive, "project": _server["project"], "port": _server["port"], "log": str(_server["log"])}
+    if alive:
+        try:
+            out["list"] = _rcon("list", timeout=3)
+        except Exception as e:
+            out["rcon"] = str(e)
+    return out
+
+
+def tool_connect(args):
+    port = int(args.get("port") or (_server["port"] if _server else 25565))
+    host = args.get("host") or "127.0.0.1"
+    total = float(args.get("timeout", 150))
+    res = call("/connect", {"host": host, "port": port})
+    w = wait_for({"inWorld": True, "timeout": min(75.0, total)})
+    out = {"connect": res, "wait": w}
+    if not w.get("matched") and total > 75:
+        # A join sometimes stalls on the connect screen (seen on Forge 1.20.1 with two clients); cancel and try once more.
+        try:
+            call("/world/leave", {})
+            call("/close", {})
+        except Exception:
+            pass
+        time.sleep(2)
+        out["retried"] = True
+        out["connect"] = call("/connect", {"host": host, "port": port})
+        w = out["wait"] = wait_for({"inWorld": True, "timeout": total - 75})
+    if not w.get("matched"):
+        out["errors"] = recent_errors()
+    return out
+
+
+def tool_mp_start(args):
+    """Server + N named clients that join it: claims every slot first, all or nothing."""
+    global _client
+    project, pdir = _project_dir(args["project"])
+    n = int(args.get("players", 2))
+    ids = [chr(97 + i) for i in range(n)]
+    slots = claim_slots([_slot_name(pdir, c) for c in ids])
+    out = {"project": project, "slotLocks": slots, "clients": {}}
+    try:
+        if not (_server and _server["popen"].poll() is None):
+            out["server"] = tool_server_start(args)
+        for c in ids:
+            out["clients"][c] = {k: v for k, v in tool_launch(dict(args, client=c, _slotsClaimed=True)).items() if k != "state"}
+        for c in ids:
+            prev, _client = _client, c
+            try:
+                w = tool_connect({"port": _server["port"]})
+            finally:
+                _client = prev
+            out["clients"][c]["joined"] = w["wait"].get("matched")
+            if w.get("retried"):
+                out["clients"][c]["retried"] = True
+            time.sleep(3)  # let the server settle the join before the next one
+            out["clients"][c]["player"] = (w["wait"].get("state") or {}).get("playerName")
+        for c in ids:
+            name = _clients.get(c, {}).get("username")
+            if name and args.get("op", True):
+                _rcon("op " + name)
+        out["list"] = _rcon("list")
+        return out
+    except Exception:
+        tool_mp_stop({})
+        release_slots(slots)
+        raise
+
+
+def tool_mp_stop(args):
+    out = {"clients": {}}
+    for c in list(_clients):
+        out["clients"][c] = stop_client(c)
+    out["server"] = tool_server_stop({})
+    return out
 
 
 def wait_for(args):
@@ -335,9 +771,36 @@ STR = {"type": "string"}
 BOOL = {"type": "boolean"}
 
 TOOLS = [
-    ("mc_launch", "Start a dev Minecraft client (gradlew runClient) for a project folder such as 'beegenerator/1.21.1', with the test bridge installed, and wait until it is controllable.",
-     S({"project": STR, "timeout": NUM}, ["project"]), tool_launch),
-    ("mc_stop", "Stop the Minecraft client this session launched (never another session's).", S(), tool_stop),
+    ("mc_launch", "Start a dev Minecraft client (gradlew runClient) for a project folder such as 'beegenerator/1.21.1', with the test bridge installed, and wait until it is controllable. "
+     "With client (an id such as 'a' or 'b') it starts one of several clients this session can run at once (for multiplayer tests): its own game folder "
+     "<project>/run-mp-<id>, offline player name (username, default Player1 for 'a', Player2 for 'b'), bridge file, and a .mcslots lock that it claims "
+     "first (it refuses when no slot is free) and releases on mc_stop. Multiplayer clients default to a light setup: 854x480 window (width/height), "
+     "render distance 5 (renderDistance), simulation distance 5, fast graphics, music off. Without client it works exactly as before (run/, no lock).",
+     S({"project": STR, "timeout": NUM, "client": STR, "username": STR, "width": INT, "height": INT, "renderDistance": INT}, ["project"]), tool_launch),
+    ("mc_stop", "Stop the Minecraft client this session launched (never another session's). With client, only that one (and its slot lock); without, every client this session launched.",
+     S({"client": STR}), tool_stop),
+    ("mc_server_start", "Start a local dedicated server for a project (gradlew runServer) in <project>/run-server, wait until it is ready, and return its port. "
+     "It sets online-mode=false (dev clients are offline), a free port, and RCON for mc_server_command; on a new properties file also creative, peaceful, "
+     "flat (flat=false for normal terrain, levelType for any type), view distance 6. Needs no client slot. If the folder has no accepted Minecraft EULA it "
+     "refuses: ask the user with AskUserQuestion, and only on a yes call mc_server_eula. Never touches ATLauncher servers or instances.",
+     S({"project": STR, "port": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "timeout": NUM}, ["project"]), tool_server_start),
+    ("mc_server_eula", "Record that the USER accepted the Minecraft EULA (https://aka.ms/MinecraftEULA) for <project>/run-server. Call it only after asking the "
+     "user with AskUserQuestion and getting a yes; pass accept=true and userAccepted=true. Writes eula.txt with a note that the user accepted it.",
+     S({"project": STR, "accept": BOOL, "userAccepted": BOOL}, ["project", "accept", "userAccepted"]), tool_server_eula),
+    ("mc_server_command", "Run a console command on this session's server (over RCON) and return its output, e.g. 'list', 'op Player1', 'say hi', 'time set day'.",
+     S({"command": STR}, ["command"]), tool_server_command),
+    ("mc_server_status", "Whether this session's server runs, its port, log, and who is online.", S(), tool_server_status),
+    ("mc_server_stop", "Stop this session's server (console 'stop', then kill if it hangs). Do it when the test ends.", S({"timeout": NUM}), tool_server_stop),
+    ("mc_connect", "Join a multiplayer server with a client (default: this session's server on 127.0.0.1) and wait until in the world. Leave any world first.",
+     S({"client": STR, "host": STR, "port": INT, "timeout": NUM}), tool_connect),
+    ("mc_disconnect", "Leave the server (or world) the client is in and return to the title screen.",
+     S({"client": STR}), lambda a: {"leave": call("/world/leave", {}), "wait": wait_for({"inWorld": False, "timeout": 60})}),
+    ("mc_multiplayer_start", "One call for a multiplayer test: claims one .mcslots lock per player (all or nothing; refuses if not enough slots are free), "
+     "starts the project's server (mc_server_start, same EULA rule), launches clients 'a', 'b', ... (Player1, Player2, ...), joins them all and ops them. "
+     "Then drive each with the usual tools and client:'a' / client:'b'.",
+     S({"project": STR, "players": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "width": INT, "height": INT, "renderDistance": INT,
+        "op": BOOL, "timeout": NUM}, ["project"]), tool_mp_start),
+    ("mc_multiplayer_stop", "Stop every client this session launched (releasing their slot locks) and its server.", S(), tool_mp_stop),
     ("mc_attach", "Join a bridge client that is already running (started by another tool or session): lists them, or attaches by pid or project. Use only when asked; the client belongs to whoever started it.",
      S({"pid": INT, "project": STR}), tool_attach),
     ("mc_state", "Current client state: open screen, in-world flag, player position/rotation/dimension/game mode, held item, block under crosshair, "
@@ -431,6 +894,14 @@ TOOLS = [
      S({"inWorld": BOOL, "screenContains": STR, "timeout": NUM}), wait_for),
 ]
 TOOL_MAP = {t[0]: t for t in TOOLS}
+CLIENT_ARG = {"type": "string", "description": "Which of this session's clients to drive (the id given to mc_launch, e.g. 'a' or 'b'). "
+              "Default: the unnamed client, else the first one launched."}
+NO_CLIENT = {"mc_server_start", "mc_server_eula", "mc_server_command", "mc_server_status", "mc_server_stop", "mc_multiplayer_start",
+             "mc_multiplayer_stop", "mc_attach"}
+
+
+def _with_client(schema):
+    return schema if "client" in schema["properties"] else dict(schema, properties=dict(schema["properties"], client=CLIENT_ARG))
 
 
 def handle(msg):
@@ -439,17 +910,21 @@ def handle(msg):
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "minecraft-testbridge", "version": "0.2.0"}}
+                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]}
+        return {"tools": [{"name": n, "description": d, "inputSchema": s if n in NO_CLIENT else _with_client(s)} for n, d, s, _ in TOOLS]}
     if method == "tools/call":
         params = msg.get("params", {})
         name = params.get("name")
         args = params.get("arguments") or {}
         if name not in TOOL_MAP:
             return {"content": [{"type": "text", "text": "Unknown tool " + str(name)}], "isError": True}
+        global _client
+        _client = args.pop("client", None) if name not in ("mc_launch", "mc_stop") else args.get("client")
+        if _client is not None:
+            _client = _safe_id(_client) if _client != "" else None
         try:
             if name == "mc_screenshot":
                 return {"content": screenshot_content(args)}
@@ -458,6 +933,8 @@ def handle(msg):
             return {"content": [{"type": "text", "text": json.dumps(result, indent=1)}] + extra}
         except Exception as e:
             return {"content": [{"type": "text", "text": "Error: %s" % e}], "isError": True}
+        finally:
+            _client = None
     if mid is None:
         return None  # notification
     raise KeyError(method)

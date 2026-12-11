@@ -509,6 +509,9 @@ public final class BridgeOps {
 			Map<String, Object> m = new LinkedHashMap<>();
 			m.put("minecraft", minecraftVersion());
 			m.put("loader", loaderName());
+			m.put("playerName", mc.getUser().getName());
+			if (mc.getCurrentServer() != null && !mc.isLocalServer())
+				m.put("server", mc.getCurrentServer().ip);
 			Screen s = mc.screen;
 			m.put("screen", s == null ? null : s.getClass().getName());
 			m.put("screenTitle", s == null ? null : s.getTitle().getString());
@@ -1208,6 +1211,21 @@ public final class BridgeOps {
 				throw new IllegalStateException("already in a world; leave it first");
 			mc.execute(() -> mc.createWorldOpenFlows().openWorld(id, () -> mc.setScreen(new TitleScreen())));
 			return ok("opening", id, "note", "Poll state until inWorld is true.");
+		});
+	}
+
+	/** mc_connect: join a multiplayer server (from the title screen; leave any world first). */
+	public Object connect(JsonObject b) throws Exception {
+		String host = b.has("host") ? b.get("host").getAsString() : "127.0.0.1";
+		int port = b.has("port") ? b.get("port").getAsInt() : 25565;
+		return onRender(() -> {
+			Minecraft mc = mc();
+			if (mc.level != null)
+				throw new IllegalStateException("already in a world; leave it first (mc_disconnect / mc_leave_world)");
+			var addr = new net.minecraft.client.multiplayer.resolver.ServerAddress(host, port);
+			var data = new net.minecraft.client.multiplayer.ServerData("Bridge test server", host + ":" + port, net.minecraft.client.multiplayer.ServerData.Type.OTHER);
+			net.minecraft.client.gui.screens.ConnectScreen.startConnecting(new TitleScreen(), mc, addr, data, false, null);
+			return ok("connecting", host + ":" + port, "player", mc.getUser().getName(), "note", "Poll state until inWorld is true.");
 		});
 	}
 

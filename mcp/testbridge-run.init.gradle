@@ -1,0 +1,29 @@
+// Gradle init script used by the Claude test bridge MCP server (gradlew <task> -I this-file).
+// For the task named in TESTBRIDGE_RUN_TASK (runClient / runServer) it switches the game folder to TESTBRIDGE_RUN_DIR
+// and appends program args (--username from TESTBRIDGE_USERNAME, newline-separated TESTBRIDGE_PROGRAM_ARGS).
+// It changes nothing else, and nothing at all when those variables are unset.
+def runTask = System.getenv('TESTBRIDGE_RUN_TASK')
+def runDir = System.getenv('TESTBRIDGE_RUN_DIR')
+if (runTask && runDir) {
+    allprojects {
+        tasks.matching { it.name == runTask }.configureEach { t ->
+            t.doFirst {
+                def d = new File(runDir)
+                d.mkdirs()
+                if (t.hasProperty('gameDirectory')) {
+                    t.gameDirectory.set(d)
+                } else {
+                    t.workingDir = d
+                }
+                def user = System.getenv('TESTBRIDGE_USERNAME')
+                if (user) {
+                    t.args('--username', user)
+                }
+                def extra = System.getenv('TESTBRIDGE_PROGRAM_ARGS')
+                if (extra) {
+                    t.args(extra.split('\n').findAll { it } as List)
+                }
+            }
+        }
+    }
+}

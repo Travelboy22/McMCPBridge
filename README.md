@@ -38,6 +38,7 @@ Each MCP server process keeps its own state file (`~/.mc-testbridge/mcp-<pid>.js
 
 **Tools:**
 - **Client:** `mc_launch`, `mc_stop`, `mc_attach`, `mc_state`, `mc_wait`, `mc_window`
+- **Multiplayer:** `mc_multiplayer_start`, `mc_multiplayer_stop`, `mc_server_start`, `mc_server_eula`, `mc_server_command`, `mc_server_status`, `mc_server_stop`, `mc_connect`, `mc_disconnect`
 - **Screens:** `mc_screenshot`, `mc_screen`, `mc_hover`, `mc_click`, `mc_drag`, `mc_scroll`, `mc_key`, `mc_type`, `mc_slot`, `mc_close_screen`
 - **Worlds:** `mc_worlds`, `mc_create_world`, `mc_open_world`, `mc_leave_world`
 - **In game:** `mc_command`, `mc_chat`, `mc_use_block`, `mc_look`, `mc_hold`, `mc_use_item`, `mc_mine`, `mc_attack`, `mc_block`, `mc_grab`
@@ -51,6 +52,13 @@ Each MCP server process keeps its own state file (`~/.mc-testbridge/mcp-<pid>.js
 - `mc_mine` and `mc_attack` hold left-click with the vanilla mining and attack logic running (vanilla only mines while the mouse is grabbed, which a driven window never is), and report ticks, break progress, the block before and after, and entities hit. `mc_hold attack` mines too. (bridge 0.2.1)
 - The bridge never grabs the mouse on its own, but a human who clicks into the focused window can play normally until they alt-tab away; `mc_grab` toggles that. (bridge 0.2.1)
 - `mc_state` reports fps, frame time and window size. `mc_window` resizes the window or switches fullscreen. `mc_screenshot` can save to `path` at an exact `width`.
+
+**Multiplayer tests** (bridge 0.3.0): one session can run a local dedicated server and several clients that join it.
+- `mc_multiplayer_start {project, players: 2}` claims one `.mcslots` lock per client (all or nothing), starts the project's server in `<project>/run-server` (`gradlew runServer`, offline mode, a free port, RCON), launches clients `a` and `b` as Player1 and Player2 in `<project>/run-mp-a` and `run-mp-b`, joins them and ops them. `mc_multiplayer_stop` stops all of it and releases the locks.
+- Every tool takes `client: "a"` / `"b"` to say which client to drive (default: the unnamed client, else the first one). `mc_launch {client}`, `mc_connect`, `mc_disconnect` and `mc_stop {client}` work one client at a time.
+- `mc_server_start`, `mc_server_command` (RCON, returns the output), `mc_server_status` and `mc_server_stop` run the server on its own. A server folder without an accepted EULA is refused until the user has said yes and `mc_server_eula {project, accept: true, userAccepted: true}` records it.
+- Multiplayer clients start light: an 854x480 window, render and simulation distance 5, fast graphics, music off (`width`, `height` and `renderDistance` change it).
+- Runs are redirected by a Gradle init script (`mcp/testbridge-run.init.gradle`, passed with `-I`), so the projects' build files stay untouched. Add `run-mp-*/` to a project's `.gitignore`.
 
 **Picking up a new version:** restart the session's MCP server (or the Claude session) to load the new `minecraft_mcp.py`, then start the client again with `mc_launch` (or `atl_test_run` / `atl_launch_offline`), which copies the current jar from `dist/`. A client that is already running keeps the old jar; the new tools then say so.
 

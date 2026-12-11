@@ -75,6 +75,7 @@ public final class BridgeServer {
 		route("/attack", (b, q) -> ops.attack(b));
 		route("/grab", (b, q) -> ops.grab(b));
 		route("/hover", (b, q) -> ops.hover(b));
+		route("/connect", (b, q) -> ops.connect(b));
 		route("/waitticks", (b, q) -> ops.waitTicks(b));
 		route("/key", (b, q) -> ops.key(b));
 		route("/type", (b, q) -> ops.type(b));
