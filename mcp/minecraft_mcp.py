@@ -421,26 +421,120 @@ def _rcon(cmd, timeout=20):
         return re.sub(r"\u00a7.", "", out)
 
 
+def _read_nbt(path):
+    """Minimal reader for a gzipped NBT file (level.dat). Returns nested dicts/lists."""
+    import gzip
+    data = gzip.decompress(Path(path).read_bytes())
+    pos = [0]
+
+    def take(n):
+        b = data[pos[0]:pos[0] + n]
+        pos[0] += n
+        return b
+
+    def string():
+        (n,) = struct.unpack(">H", take(2))
+        return take(n).decode("utf-8", errors="replace")
+
+    def payload(t):
+        if t == 1: return struct.unpack(">b", take(1))[0]
+        if t == 2: return struct.unpack(">h", take(2))[0]
+        if t == 3: return struct.unpack(">i", take(4))[0]
+        if t == 4: return struct.unpack(">q", take(8))[0]
+        if t == 5: return struct.unpack(">f", take(4))[0]
+        if t == 6: return struct.unpack(">d", take(8))[0]
+        if t == 7:
+            (n,) = struct.unpack(">i", take(4)); take(n); return None
+        if t == 8: return string()
+        if t == 9:
+            et = take(1)[0]
+            (n,) = struct.unpack(">i", take(4))
+            return [payload(et) for _ in range(n)]
+        if t == 10:
+            out = {}
+            while True:
+                tt = take(1)[0]
+                if tt == 0:
+                    return out
+                name = string()
+                out[name] = payload(tt)
+        if t == 11:
+            (n,) = struct.unpack(">i", take(4)); take(4 * n); return None
+        if t == 12:
+            (n,) = struct.unpack(">i", take(4)); take(8 * n); return None
+        raise ValueError("bad NBT tag %d" % t)
+
+    t = take(1)[0]
+    string()
+    return payload(t)
+
+
+def _world_generator(sdir):
+    """(type, settings) of the existing world's overworld generator, or None when there is no readable world."""
+    f = sdir / "world" / "level.dat"
+    if not f.exists():
+        return None
+    try:
+        gen = _read_nbt(f)["Data"]["WorldGenSettings"]["dimensions"]["minecraft:overworld"]["generator"]
+    except Exception:
+        return ("unreadable", None)
+    settings = gen.get("settings")
+    return (gen.get("type"), settings if isinstance(settings, str) else None)
+
+
+def _generator_matches(level_type, gen):
+    gtype, settings = gen
+    if gtype == "unreadable":
+        return True
+    lt = level_type.replace("\\:", ":").lower()
+    if lt in ("minecraft:flat", "flat"):
+        return gtype == "minecraft:flat"
+    if lt in ("minecraft:normal", "normal", "default", "minecraft:large_biomes", "minecraft:amplified"):
+        return gtype == "minecraft:noise"
+    ns = lt.split(":")[0]
+    return (gtype or "").startswith(ns + ":") or (settings or "").startswith(ns + ":")
+
+
+def _project_default_level_type(pdir):
+    """The world type a full (non-flat) server of this project should use: TFC projects need tfc:overworld."""
+    try:
+        text = (pdir / "build.gradle").read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        text = ""
+    return "tfc:overworld" if "terrafirmacraft" in text else "minecraft:normal"
+
+
 def _server_props(sdir, args, port, rcon_port, password):
     f = sdir / "server.properties"
     lines = f.read_text(encoding="utf-8", errors="replace").splitlines() if f.exists() else []
     keys = {l.split("=", 1)[0]: i for i, l in enumerate(lines) if "=" in l and not l.startswith("#")}
     forced = {"server-port": port, "online-mode": "false", "enable-rcon": "true", "rcon.port": rcon_port, "rcon.password": password,
               "server-ip": "", "enforce-secure-profile": "false"}
-    defaults = {"motd": "Claude test bridge server", "gamemode": args.get("gameMode", "creative"), "difficulty": "peaceful",
+    defaults = {"motd": "Claude test bridge server", "gamemode": "creative", "difficulty": "peaceful",
                 "spawn-protection": "0", "view-distance": "6", "simulation-distance": "6", "max-players": "4",
-                "level-type": "minecraft:flat" if args.get("flat", True) else "minecraft:normal", "spawn-monsters": "false",
-                "sync-chunk-writes": "false", "allow-flight": "true"}
+                "level-type": "minecraft:flat", "spawn-monsters": "false", "sync-chunk-writes": "false", "allow-flight": "true"}
+    # Options the caller asked for are always written, before the server first starts (it makes its world from them).
     if args.get("levelType"):
         forced["level-type"] = args["levelType"]
-    for k, v in list(forced.items()) + [(k, v) for k, v in defaults.items() if k not in keys]:
-        line = "%s=%s" % (k, v)
+    elif "flat" in args:
+        forced["level-type"] = "minecraft:flat" if args["flat"] else args.get("_defaultLevelType", "minecraft:normal")
+    if args.get("gameMode"):
+        forced["gamemode"] = args["gameMode"]
+    forced["level-type"] = str(forced.get("level-type", "")).replace("\\:", ":") or None
+    if forced["level-type"] is None:
+        del forced["level-type"]
+    for k, v in list(forced.items()) + [(k, v) for k, v in defaults.items() if k not in keys and k not in forced]:
+        line = "%s=%s" % (k, str(v).replace(":", "\\:") if k == "level-type" else v)
         if k in keys:
             lines[keys[k]] = line
         else:
             keys[k] = len(lines)
             lines.append(line)
     f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for l in lines:
+        if l.startswith("level-type="):
+            return l.split("=", 1)[1].replace("\\:", ":")
+    return "minecraft:normal"
 
 
 def _project_dir(project):
@@ -497,7 +591,18 @@ def tool_server_start(args):
     port = int(args.get("port") or _free_port(25600))
     rcon_port = _free_port(port + 1 if not args.get("port") else 25700)
     password = secrets.token_hex(12)
-    _server_props(sdir, args, port, rcon_port, password)
+    level_type = _server_props(sdir, dict(args, _defaultLevelType=_project_default_level_type(pdir)), port, rcon_port, password)
+    world_note = None
+    gen = _world_generator(sdir)
+    if gen and not _generator_matches(level_type, gen):
+        if args.get("resetWorld"):
+            aside = sdir / ("world-old-%s" % time.strftime("%Y%m%d-%H%M%S"))
+            (sdir / "world").rename(aside)
+            world_note = "The existing world (generator %s %s) did not match level-type %s; moved it to %s, so a new world is made." % (
+                gen[0], gen[1] or "", level_type, aside.name)
+        else:
+            world_note = ("WARNING: the existing world in %s was made with generator %s %s, which does not match level-type %s. The server keeps "
+                          "using that world; pass resetWorld=true to move it aside and generate a new one." % (sdir / "world", gen[0], gen[1] or "", level_type))
     logfile = pdir / "mcp-server.log"
     p = gradle_run(pdir, "runServer", sdir, logfile, {})
     _server = {"project": project, "pdir": pdir, "popen": p, "port": port, "rconPort": rcon_port, "rconPassword": password,
@@ -516,6 +621,7 @@ def tool_server_start(args):
         except Exception:
             continue
         return {"started": project, "loader": loader, "minecraft": version, "host": "127.0.0.1", "port": port, "eula": eula_note or "already accepted",
+                "levelType": level_type, "world": world_note or ("new world" if not gen else "existing world matches"),
                 "folder": str(sdir), "log": str(logfile), "list": players,
                 "note": "Clients join with mc_connect {client, port:%d}. Commands: mc_server_command." % port}
     tool_server_stop({})
@@ -794,10 +900,12 @@ TOOLS = [
      S({"client": STR}), tool_stop),
     ("mc_server_start", "Start a local dedicated server for a project (gradlew runServer) in <project>/run-server, wait until it is ready, and return its port. "
      "It sets online-mode=false (dev clients are offline), a free port, and RCON for mc_server_command; on a new properties file also creative, peaceful, "
-     "flat (flat=false for normal terrain, levelType for any type), view distance 6. Needs no client slot. A server folder in the modding folder without "
+     "flat (flat=false: the project's normal world type, tfc:overworld when it depends on TFC; levelType for any type), view distance 6. "
+     "Requested options (flat, levelType, gameMode) are written before the server starts, every time. If an existing world was made with another "
+     "generator the output warns; resetWorld=true moves it aside (world-old-<time>) so a new one is made. Needs no client slot. A server folder in the modding folder without "
      "an accepted Minecraft EULA gets eula=true written automatically (the user's standing acceptance for local test servers; the output says so). "
      "Never touches ATLauncher servers or instances.",
-     S({"project": STR, "port": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "timeout": NUM}, ["project"]), tool_server_start),
+     S({"project": STR, "port": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "resetWorld": BOOL, "timeout": NUM}, ["project"]), tool_server_start),
     ("mc_server_eula", "Write eula=true for <project>/run-server ahead of time (mc_server_start does it by itself; the user gave a standing acceptance of the "
      "Minecraft EULA for local test servers in the modding folder). Pass accept=true.",
      S({"project": STR, "accept": BOOL, "userAccepted": BOOL}, ["project", "accept", "userAccepted"]), tool_server_eula),
@@ -812,7 +920,7 @@ TOOLS = [
     ("mc_multiplayer_start", "One call for a multiplayer test: claims one .mcslots lock per player (all or nothing; refuses if not enough slots are free), "
      "starts the project's server (mc_server_start, EULA accepted automatically), launches clients 'a', 'b', ... (Player1, Player2, ...), joins them all and ops them. "
      "Then drive each with the usual tools and client:'a' / client:'b'.",
-     S({"project": STR, "players": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "width": INT, "height": INT, "renderDistance": INT,
+     S({"project": STR, "players": INT, "flat": BOOL, "levelType": STR, "gameMode": STR, "resetWorld": BOOL, "width": INT, "height": INT, "renderDistance": INT,
         "op": BOOL, "timeout": NUM}, ["project"]), tool_mp_start),
     ("mc_multiplayer_stop", "Stop every client this session launched (releasing their slot locks) and its server.", S(), tool_mp_stop),
     ("mc_attach", "Join a bridge client that is already running (started by another tool or session): lists them, or attaches by pid or project. Use only when asked; the client belongs to whoever started it.",
@@ -924,7 +1032,7 @@ def handle(msg):
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.1"}}
+                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.2"}}
     if method == "ping":
         return {}
     if method == "tools/list":
