@@ -924,7 +924,7 @@ def handle(msg):
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.0"}}
+                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.1"}}
     if method == "ping":
         return {}
     if method == "tools/list":
