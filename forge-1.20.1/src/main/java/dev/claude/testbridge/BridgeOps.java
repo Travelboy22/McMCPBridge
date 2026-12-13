@@ -164,8 +164,13 @@ public final class BridgeOps {
 		if (attackActive)
 			attackTick(tmc);
 		boolean hasLevel = tmc.level != null;
-		if (hadLevel && !hasLevel)
+		if (hadLevel && !hasLevel) {
 			releaseAllRaw("left the world"); // never leave a key stuck down across a disconnect
+			for (int code : holdVirtual)
+				if (!rawHeld.contains(code))
+					BridgeHooks.VIRTUAL_KEYS.remove(code);
+			holdVirtual.clear();
+		}
 		hadLevel = hasLevel;
 		if (!useHoldDone) {
 			Minecraft mc = mc();
@@ -407,6 +412,8 @@ public final class BridgeOps {
 	/** Raw keys pressed with mc_key down=true and not released yet, in press order. */
 	private final List<Integer> rawHeld = new java.util.concurrent.CopyOnWriteArrayList<>();
 	private boolean hadLevel;
+	/** Raw key codes of key bindings held with mc_hold, so they read as held for raw key polling too. */
+	private final List<Integer> holdVirtual = new java.util.concurrent.CopyOnWriteArrayList<>();
 
 	private void releaseAllRaw(String why) {
 		if (rawHeld.isEmpty())
@@ -1321,7 +1328,24 @@ public final class BridgeOps {
 				case "attack" -> o.keyAttack;
 				default -> throw new IllegalArgumentException("unknown key " + name);
 			};
+			if (b.has("tap") && b.get("tap").getAsBoolean()) {
+				// One click: the binding's next handling sees a single press, nothing stays held.
+				if (k == o.keyAttack || k == o.keyUse)
+					((MinecraftAccessor) mc()).testbridge$setMissTime(0);
+				KeyMapping.click(k.getKey());
+				return ok("key", name, "tap", true);
+			}
 			k.setDown(down);
+			// Mods that poll the raw key state (Create train controls, for one) only see keys that read as held.
+			InputConstants.Key bound = k.getKey();
+			if (bound.getType() == InputConstants.Type.KEYSYM && bound.getValue() > 0) {
+				if (down) {
+					holdVirtual.add(bound.getValue());
+					BridgeHooks.VIRTUAL_KEYS.add(bound.getValue());
+				} else if (holdVirtual.remove((Integer) bound.getValue()) && !rawHeld.contains(bound.getValue())) {
+					BridgeHooks.VIRTUAL_KEYS.remove(bound.getValue());
+				}
+			}
 			if (k == o.keyAttack && !attackActive) {
 				BridgeHooks.forceAttack = down; // keep mining while held, though the mouse isn't grabbed
 				if (down && mc().screen == null) {

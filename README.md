@@ -46,6 +46,7 @@ Each MCP server process keeps its own state file (`~/.mc-testbridge/mcp-<pid>.js
 **Input that behaves like a player** (bridge 0.2.0):
 - `mc_click` at `x,y`, `mc_drag` and `mc_scroll` move the game's cursor, let frames render so hover states update, then go through the game's own mouse callbacks. Custom screens that track the cursor themselves (FTB Quests, modded grids) react as to a human click, and the carried item stays on the cursor.
 - `mc_key` with `raw=true` goes through the real GLFW key callback, and the key reads as held for code that polls the key state: F3, F2, `f3+b`, `f3+g`, mod hotkeys.
+- `mc_hold` movement keys also read as held in the raw key state, so mods that poll keys directly (Create train controls) react to them. (bridge 0.3.3)
 - `mc_key` raw with `down=true` holds a key (Shift for "hold Shift" tooltips) while other calls run; `down=false` releases it, and held keys are released when the world unloads. `mc_hover` returns the tooltip under a slot or point as text. (bridge 0.2.2)
 - `mc_use_item` and `mc_use_block` take `holdTicks` to hold right-click (eating, bows, TFC firestarter).
 - Actions return the `chat` and `actionBar` lines that appeared while they ran. `mc_chat` marks action-bar entries with `"overlay": true`.

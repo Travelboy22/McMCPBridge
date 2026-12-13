@@ -1004,9 +1004,13 @@ TOOLS = [
      S({"grab": BOOL}), lambda a: call("/grab", a)),
     ("mc_look", "Turn the player: either yaw+pitch, or look at a point x,y,z.", S({"yaw": NUM, "pitch": NUM, "x": NUM, "y": NUM, "z": NUM}), lambda a: call("/look", a)),
     ("mc_hold", "Hold (down=true, default) or release (down=false) a player key: sneak, sprint, jump, forward, back, left, right, use, attack. Held keys act like a real player holding them (e.g. sneak + mc_use_block = sneak-right-click). "
+     "The key each binding is bound to also reads as held in the raw key state while held, so mods that poll keys directly react too: "
+     "e.g. Create train controls: look at the controls, mc_hold {key:'use', tap:true} (one click; holding use toggles them every 4 ticks), "
+     "then mc_hold forward/back (and left/right) to drive; stay within 8 blocks of the controls or Create stops the controlling. "
+     "tap=true presses the binding once without holding it. "
      "Holding attack presses left-click once (hit or start mining) and keeps mining whatever is under the crosshair until released; mc_mine and mc_attack do the same with a result. "
      "raw=true instead holds any keyboard key through the real key path (shift, ctrl, alt, f3, a letter...), like mc_key raw with down; note that 'shift' without raw is the sneak key binding.",
-     S({"key": STR, "down": BOOL, "raw": BOOL}, ["key"]), with_chat(tool_hold, 100)),
+     S({"key": STR, "down": BOOL, "raw": BOOL, "tap": BOOL}, ["key"]), with_chat(tool_hold, 100)),
     ("mc_use_item", "Use the held item in the air (right-click without a target block). hand: main (default) or off. "
      "holdTicks keeps the use key held that many client ticks, then releases (eat: 32+, bow: 20 for full draw, TFC firestarter: ~75 while looking at the block). "
      "Returns the hold outcome and chat and actionBar lines that appeared.",
@@ -1032,7 +1036,7 @@ def handle(msg):
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.2"}}
+                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.3"}}
     if method == "ping":
         return {}
     if method == "tools/list":
