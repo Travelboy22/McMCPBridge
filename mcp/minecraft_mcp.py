@@ -34,6 +34,7 @@ PROTOCOL = "2025-06-18"
 # Bridge jars to drop into run/mods for dev clients, by (loader, minecraft version).
 BRIDGE_JARS = {
     ("neoforge", "1.21.1"): "testbridge-neoforge-1.21.1.jar",
+    ("neoforge", "26.1.2"): "testbridge-neoforge-26.1.2.jar",
     ("forge", "1.20.1"): "testbridge-forge-1.20.1-dev.jar",
 }
 
