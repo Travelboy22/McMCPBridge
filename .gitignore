@@ -6,6 +6,8 @@
 # Dev runs
 /*/run/
 /*/runs/
+/*/run-server/
+/*/run-mp-*/
 *.log
 
 # Python

@@ -42,6 +42,7 @@ Each MCP server process keeps its own state file (`~/.mc-testbridge/mcp-<pid>.js
 - **Screens:** `mc_screenshot`, `mc_screen`, `mc_hover`, `mc_click`, `mc_drag`, `mc_scroll`, `mc_key`, `mc_type`, `mc_slot`, `mc_close_screen`
 - **Worlds:** `mc_worlds`, `mc_create_world`, `mc_open_world`, `mc_leave_world`
 - **In game:** `mc_command`, `mc_chat`, `mc_use_block`, `mc_look`, `mc_hold`, `mc_use_item`, `mc_mine`, `mc_attack`, `mc_block`, `mc_grab`
+- **Voice chat:** `mc_voice_state`, `mc_voice_say`, `mc_voice_hear`
 
 **Input that behaves like a player** (bridge 0.2.0):
 - `mc_click` at `x,y`, `mc_drag` and `mc_scroll` move the game's cursor, let frames render so hover states update, then go through the game's own mouse callbacks. Custom screens that track the cursor themselves (FTB Quests, modded grids) react as to a human click, and the carried item stays on the cursor.
@@ -61,6 +62,17 @@ Each MCP server process keeps its own state file (`~/.mc-testbridge/mcp-<pid>.js
 - The server's world type: flat by default; `flat: false` uses the project's normal type (`tfc:overworld` when it depends on TFC), `levelType` any type. Requested options are written to `server.properties` before every start; if the existing world was made with another generator, the output warns, and `resetWorld: true` moves it aside. (0.3.2)
 - Multiplayer clients start light: an 854x480 window, render and simulation distance 5, fast graphics, music off (`width`, `height` and `renderDistance` change it).
 - Runs are redirected by a Gradle init script (`mcp/testbridge-run.init.gradle`, passed with `-I`), so the projects' build files stay untouched. Add `run-mp-*/` to a project's `.gitignore`.
+
+**Simple Voice Chat tests** (bridge 0.4.0): a test client can speak and listen. Nothing depends on the voice chat mod: without it the three tools answer `present: false`.
+- While the bridge is loaded the voice chat never opens a real microphone. It gets a stand-in that gives silence, or the test tone while `mc_voice_say` runs, so tests work on a PC without a microphone and never pick up the room.
+- **Test mode** (on by default) makes the voice chat act as set up and enabled: its setup ("onboarding") and its own "disabled" switch are ignored in memory, and its saved settings stay untouched. **Silent** (on by default) replaces every voice chat sound with silence just before it plays, so nothing comes out of the speakers. `mc_voice_state {testMode, silent}` changes them.
+- `mc_voice_state` reports the link to the voice server (authenticated, connected, address, port, voice distance), sound output, the microphone thread, the effective and saved switches, the other players as the voice chat sees them (connected, disconnected, disabled or no voice chat), and the last voice chat error.
+- `mc_voice_say {frequency: 440, durationMs: 2000, whisper, amplitude}` sends a sine tone the mod's real way out: its microphone thread, its Opus encoder and this client's own link. It acts as if push-to-talk were held, also with voice activation or when muted, and skips noise suppression and gain control for the tone. It returns `packetsSent` (50 a second).
+- `mc_voice_hear {action: start | read | stop}` notes what the voice chat is about to play, per speaker. It reports packets, first and last time, length, RMS and peak, `dominantHz`, and the kind of sound: `entity` (near a player), `location` (at a place) or `static` (everywhere, such as a group). `wavDir` on start and stop writes one WAV per speaker, and `play: true` lets one capture be heard.
+- Each capture also counts per speaker the packets that `arrived` and the frames really `played`. The voice chat silently drops near-a-player sound when it can't find the speaker in the level, or when the sound is farther from the main camera than its distance. A capture also gives `maxPlayedGapMs`, counts per 100 ms, and `speakerToCamera` (min/avg/max distance from each played positional sound to the main camera).
+- **Joining a world opened to LAN:** for offline test accounts, the client's failed Mojang session check ("Invalid session") is ignored, so `/publish` on one client plus `mc_connect {host: '127.0.0.1', port}` on the other works without a helper mod. The server still decides: an integrated server lets the player in, an online-mode server refuses. `mc_voice_state` counts these as `offlineSessionChecksSkipped`.
+- Tested in game on NeoForge 1.21.1 with voice chat 2.6.22 (dedicated server and LAN). The Forge 1.20.1 (voice chat 2.5) and NeoForge 26.1.2 builds compile, but they have not been tested in game yet.
+- Works with voice chat 2.6 (NeoForge 1.21.1) and 2.5 (Forge 1.20.1). On a dedicated server, set the voice port in `run-server/config/voicechat/voicechat-server.properties` if two servers could run at once.
 
 **Picking up a new version:** restart the session's MCP server (or the Claude session) to load the new `minecraft_mcp.py`, then start the client again with `mc_launch` (or `atl_test_run` / `atl_launch_offline`), which copies the current jar from `dist/`. A client that is already running keeps the old jar; the new tools then say so.
 

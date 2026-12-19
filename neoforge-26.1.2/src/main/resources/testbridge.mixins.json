@@ -3,6 +3,6 @@
   "minVersion": "0.8",
   "package": "dev.claude.testbridge.mixin",
   "compatibilityLevel": "JAVA_25",
-  "client": ["MouseHandlerMixin", "MouseHandlerAccessor", "MinecraftAccessor", "InputConstantsMixin", "ChatComponentMixin", "GuiMixin", "MinecraftMixin", "MultiPlayerGameModeAccessor", "MultiPlayerGameModeMixin", "KeyboardHandlerAccessor", "GuiGraphicsMixin", "ClientTextTooltipAccessor"],
+  "client": ["MouseHandlerMixin", "MouseHandlerAccessor", "MinecraftAccessor", "InputConstantsMixin", "ChatComponentMixin", "GuiMixin", "MinecraftMixin", "MultiPlayerGameModeAccessor", "MultiPlayerGameModeMixin", "KeyboardHandlerAccessor", "GuiGraphicsMixin", "ClientTextTooltipAccessor", "voice.VcMicrophoneManagerMixin", "voice.VcPttKeyHandlerMixin", "voice.VcMicrophoneProcessorMixin", "voice.VcMicThreadMixin", "voice.VcStateMixin", "voice.VcOnboardingMixin", "voice.VcChatUtilsMixin", "voice.VcClientPluginManagerMixin", "voice.VcAudioChannelMixin", "ClientHandshakeMixin"],
   "injectors": { "defaultRequire": 1 }
 }

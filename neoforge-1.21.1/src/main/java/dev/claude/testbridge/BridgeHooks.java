@@ -85,4 +85,12 @@ public final class BridgeHooks {
 		if (o != null && message != null)
 			o.recordChat(message, true, true);
 	}
+
+	/** Times an offline account's failed Mojang session check was ignored on joining (see ClientHandshakeMixin). */
+	public static volatile int sessionCheckSkipped;
+
+	/** Offline / dev accounts carry a placeholder token; real Microsoft tokens are long JWTs. */
+	public static boolean offlineAccount(String token) {
+		return token == null || token.length() < 40 || !token.contains(".");
+	}
 }

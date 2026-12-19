@@ -156,7 +156,7 @@ def claim_slots(names):
 def release_slots(names):
     for n in names:
         try:
-            (SLOTS_DIR / (n + ".lock")).unlink()
+            (SLOTS_DIR / (n if n.endswith(".lock") else n + ".lock")).unlink()
         except OSError:
             pass
 
@@ -1017,6 +1017,29 @@ TOOLS = [
      "Returns the hold outcome and chat and actionBar lines that appeared.",
      S({"hand": STR, "holdTicks": INT, "chatWaitMs": INT}), with_chat(lambda a: call("/useitem", a, timeout=hold_timeout(a)), 300)),
     ("mc_block", "Read the block state and block entity data at x,y,z (client-side view).", S({"x": INT, "y": INT, "z": INT}, ["x", "y", "z"]), lambda a: call("/block", a)),
+    ("mc_voice_state", "Simple Voice Chat on this client: present or not, the link to the voice server (authenticated, connected, address, port, "
+     "voice distance), whether sound output is ready, the microphone thread, this client's effective disabled/muted state and its saved settings "
+     "(onboarding, muted, disabled, activation), the other players as the voice chat sees them (connected / disconnected / disabled / no voice "
+     "chat, with distance) and the last voice chat error. With the bridge loaded the voice chat never opens a real microphone (a stand-in gives "
+     "silence or the test tone). testMode (default on) makes it act as set up and enabled without changing its saved settings; silent (default on) "
+     "replaces all voice chat sound with silence before it plays, so nothing comes out of the speakers. Pass testMode or silent to change them.",
+     S({"testMode": BOOL, "silent": BOOL}), lambda a: call("/voice/state", a)),
+    ("mc_voice_say", "Make this client speak a sine test tone through Simple Voice Chat's real way out: its microphone thread (stand-in microphone, "
+     "never the real one), its Opus encoder and its own link to the voice server, as if push-to-talk were held (works with voice activation and "
+     "when muted too; noise suppression and gain control are skipped for the tone). Defaults: frequency 440 Hz, durationMs 2000, amplitude 0.5 "
+     "(of full scale). whisper sends it as a whisper. wait (default true) returns when the tone is sent, with packetsSent (50 per second). "
+     "Returns problems instead when the client is not linked to a voice server.",
+     S({"frequency": NUM, "durationMs": INT, "amplitude": NUM, "whisper": BOOL, "wait": BOOL}),
+     lambda a: call("/voice/say", a, timeout=10 + float(a.get("durationMs", 2000)) / 1000.0)),
+    ("mc_voice_hear", "Capture what Simple Voice Chat is about to play on this client. action 'start' clears and starts a capture (wavDir keeps the "
+     "sound for WAV files; play:true lets it out of the speakers for this capture), 'read' reports without stopping, 'stop' stops and reports "
+     "(wavDir writes one 48 kHz mono WAV per speaker there). Per speaker: uuid, name, kinds (entity = near a player, location = at a place, "
+     "static = everywhere, e.g. a group), packets, stopPackets, whisperPackets, firstMs and lastMs (from the capture start), lengthMs, rms and "
+     "peak (0..1) and dominantHz (strongest frequency, -1 when too short), plus arrived (packets that reached this client), played (frames "
+     "handed to the speaker; the voice chat silently drops near-a-player sound whose speaker it can't find or that is farther from the main "
+     "camera than the voice distance), notPlayed, maxPlayedGapMs, arrivedPer100ms and playedPer100ms (counts per 100 ms from the capture "
+     "start), and speakerToCamera min/avg/max (distance from each played positional sound to the main camera at that moment).",
+     S({"action": STR, "wavDir": STR, "play": BOOL}, ["action"]), lambda a: call("/voice/hear", a)),
     ("mc_wait", "Wait until a condition holds: inWorld true/false and/or the open screen's class or title contains screenContains ('' = no screen).",
      S({"inWorld": BOOL, "screenContains": STR, "timeout": NUM}), wait_for),
 ]
@@ -1037,7 +1060,7 @@ def handle(msg):
     if method == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "minecraft-testbridge", "version": "0.3.3"}}
+                "serverInfo": {"name": "minecraft-testbridge", "version": "0.4.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":

@@ -92,6 +92,9 @@ public final class BridgeServer {
 		route("/hold", (b, q) -> ops.hold(b));
 		route("/useitem", (b, q) -> ops.useItem(b));
 		route("/block", (b, q) -> ops.block(b));
+		route("/voice/state", (b, q) -> VoiceBridge.state(b));
+		route("/voice/say", (b, q) -> VoiceBridge.say(b));
+		route("/voice/hear", (b, q) -> VoiceBridge.hear(b));
 		server.createContext("/screenshot", this::screenshot);
 		server.start();
 		writeStateFile();

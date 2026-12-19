@@ -170,6 +170,7 @@ public final class BridgeOps {
 				if (!rawHeld.contains(code))
 					BridgeHooks.VIRTUAL_KEYS.remove(code);
 			holdVirtual.clear();
+			VoiceBridge.reset();
 		}
 		hadLevel = hasLevel;
 		if (!useHoldDone) {
