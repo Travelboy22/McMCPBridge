@@ -35,6 +35,7 @@ PROTOCOL = "2025-06-18"
 BRIDGE_JARS = {
     ("neoforge", "1.21.1"): "testbridge-neoforge-1.21.1.jar",
     ("neoforge", "26.1.2"): "testbridge-neoforge-26.1.2.jar",
+    ("neoforge", "26.2"): "testbridge-neoforge-26.2.jar",
     ("forge", "1.20.1"): "testbridge-forge-1.20.1-dev.jar",
 }
 
